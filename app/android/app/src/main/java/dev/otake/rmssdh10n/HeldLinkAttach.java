@@ -8,7 +8,8 @@ package dev.otake.rmssdh10n;
  * connectable session. This prepares the SDK's session for that address ahead of the ordinary
  * connect: it restores the Polar model from the phone's remembered name (without it the SDK
  * treats the sensor as having no H10 internal recording) and marks it connectable. Call it
- * only while the phone reports the link.
+ * only while the phone reports the link. {@link HeldLinkDiscovery} then finishes the
+ * connection, which the SDK reports without discovering the services.
  */
 final class HeldLinkAttach {
     /** The Polar SDK's session for the H10's address. */

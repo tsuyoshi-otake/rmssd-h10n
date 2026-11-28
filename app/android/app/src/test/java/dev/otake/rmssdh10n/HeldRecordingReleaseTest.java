@@ -3,10 +3,16 @@ package dev.otake.rmssdh10n;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.Test;
 
@@ -99,7 +105,7 @@ public class HeldRecordingReleaseTest {
     @Test public void unknownOwnershipChangesNothing() {
         Fake h10 = new Fake();
         h10.active = new RecordingOwnership.Probe(Kind.UNKNOWN, null);
-        assertEquals(Outcome.DEVICE_FAILED, h10.release());
+        assertEquals(Outcome.STATUS_FAILED, h10.release());
         assertEquals(calls("active"), h10.calls);
     }
 
@@ -114,18 +120,33 @@ public class HeldRecordingReleaseTest {
         Fake stop = new Fake();
         stop.active = new RecordingOwnership.Probe(Kind.OURS, MINE);
         stop.stopOk = false;
-        assertEquals(Outcome.DEVICE_FAILED, stop.release());
+        assertEquals(Outcome.STOP_FAILED, stop.release());
         assertEquals(calls("active", "stop"), stop.calls);
 
         Fake list = new Fake();
         list.entries = null;
-        assertEquals(Outcome.DEVICE_FAILED, list.release());
+        assertEquals(Outcome.LIST_FAILED, list.release());
         assertFalse(list.calls.contains("remove"));
 
         Fake fetch = new Fake();
         fetch.rr = null;
-        assertEquals(Outcome.DEVICE_FAILED, fetch.release());
+        assertEquals(Outcome.FETCH_FAILED, fetch.release());
         assertEquals(calls("active", "list", "fetch"), fetch.calls);
+    }
+
+    /** The screen names the step that failed, so each failure has its own reason and text. */
+    @Test public void everyFailureHasItsOwnReasonAndScreenText() throws Exception {
+        String screen = new String(Files.readAllBytes(Paths.get("../../www/index.html")),
+                StandardCharsets.UTF_8);
+        Set<String> reasons = new HashSet<>();
+        for (Outcome outcome : Outcome.values()) {
+            boolean failure = outcome != Outcome.RELEASED && outcome != Outcome.LINK_LOST
+                    && outcome != Outcome.NOT_THE_CONFIRMED_RECORDING;
+            assertEquals(outcome.name(), failure, outcome.failureReason != null);
+            if (!failure) continue;
+            assertTrue(outcome.name(), reasons.add(outcome.failureReason));
+            assertTrue(outcome.failureReason, screen.contains(" " + outcome.failureReason + ": '"));
+        }
     }
 
     @Test public void anUnstoredPayloadIsNeverRemoved() {
@@ -138,7 +159,7 @@ public class HeldRecordingReleaseTest {
     @Test public void aFailedRemovalIsReportedAfterThePayloadWasKept() {
         Fake h10 = new Fake();
         h10.removeOk = false;
-        assertEquals(Outcome.DEVICE_FAILED, h10.release());
+        assertEquals(Outcome.REMOVE_FAILED, h10.release());
         assertEquals(calls("active", "list", "fetch", "preserve", "remove"), h10.calls);
     }
 
