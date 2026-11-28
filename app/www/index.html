@@ -162,6 +162,15 @@
     .rep-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
     .rep-peaks { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: #c9d3df; margin-bottom: 6px; }
     .rep-foot { font-size: 11px; color: var(--muted); }
+    /* stress report and bathing estimate stacked in one grid cell (#38) */
+    .reports { display: flex; flex-direction: column; gap: 10px; margin: 2px 0 12px; min-width: 0; }
+    .reports > .report { margin: 0; }
+    .bath-title { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 700; margin-bottom: 8px; }
+    .bath-title span { font-size: 12px; font-weight: 400; color: var(--muted); }
+    .bath-ep { margin-bottom: 10px; }
+    .bath-ep .rep-rows { margin-bottom: 4px; }
+    .bath-when { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 17px; font-weight: 700; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+    .bath-when em { font-style: normal; font-size: 12px; font-weight: 400; color: var(--muted); }
 
     .cards { display: grid; grid-template-columns: repeat(5, 1fr) minmax(140px, .66fr); gap: 14px; margin-bottom: 14px; align-items: stretch; }
     .card {
@@ -418,7 +427,10 @@
       <span class="section-subtitle">ストレスレポート</span>
       <span id="reportNote" style="font-size:12px;color:#6e7681"></span>
     </div>
-    <div id="stressReport" class="report"></div>
+    <div class="reports">
+      <div id="stressReport" class="report"></div>
+      <div id="bathReport" class="report" hidden></div>
+    </div>
     <div class="section sub">
       <span class="section-subtitle">5分平均</span>
       <span id="trend5Info" style="font-size:12px;color:#6e7681"></span>
@@ -1329,6 +1341,7 @@
           redrawFromHistory();              // rebuild the detail chart from accumulated points
           redrawTrend();                    // and both trend charts
           if (pendingStatus) { applyStatus(pendingStatus); pendingStatus = null; }
+          refreshBathReport();
           forceRepaint();                   // WebView sometimes resumes without painting; nudge it
         }
       });
@@ -1489,6 +1502,55 @@
         + (dist.length ? `<div class="rep-dist">${seg}</div><div class="rep-legend">${legend}</div>` : '')
         + (peak ? `<div class="rep-peaks"><span>最高ストレス ${fmtT(peak.t)} <b style="color:${STATE_COLORS.high}">${peak.a}</b></span><span>最低 ${fmtT(trough.t)} <b style="color:${STATE_COLORS.calm}">${trough.a}</b></span></div>` : '')
         + `<div class="rep-foot">計測 ${cov}・RMSSD/HR からの推定（医療診断ではありません）</div>`;
+    }
+
+    // ---- bathing estimate (#38) ----------------------------------------------
+    // The native engine looks for bathing-shaped heart-rate rises in the last 24 h
+    // of stored points; this only asks it and shows the answer.
+    const BATH_REFRESH_MS = 5 * 60 * 1000;
+    let bathLoading = false, bathAgain = false;
+    function renderBathReport(episodes) {
+      const box = document.getElementById('bathReport');
+      if (!box) return;
+      box.hidden = !episodes;                 // null: nothing to ask (remote view, ?sim=1)
+      if (!episodes) return;
+      const today = new Date().toDateString();
+      const day = (ms) => (new Date(ms).toDateString() === today ? '' : '昨日 ');
+      const clock = (ms) => new Date(ms).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+      const span = (ms) => {
+        const s = Math.round(ms / 1000);
+        return s < 60 ? `約${s}秒` : `約${Math.floor(s / 60)}分${s % 60 ? `${s % 60}秒` : ''}`;
+      };
+      const row = (k, v) => `<div class="rep-row"><span class="rep-k">${k}</span><span class="rep-v">${v}</span></div>`;
+      const list = episodes.map((e) => `<div class="bath-ep">`
+        + `<div class="bath-when">${day(e.startMs)}${clock(e.startMs)}〜${clock(e.endMs)} ごろ`
+        + `<em>約${Math.round((e.endMs - e.startMs) / 60000)}分</em></div>`
+        + `<div class="rep-rows">`
+        + row('直前の安静時の心拍', `${e.restingHr}bpm`)
+        + row('最大心拍', `${e.peakHr}bpm`)
+        + row('接続の途切れ', e.gapCount ? `${e.gapCount}回<em>計 ${span(e.gapMs)}</em>` : 'なし')
+        + `</div>`
+        + (e.motionKnown ? '' : '<div class="rep-foot">加速度データがないため、心拍の形が似た運動とは区別できません。</div>')
+        + `</div>`).join('');
+      box.innerHTML = '<div class="bath-title">入浴らしい時間（推定）<span>直近24時間</span></div>'
+        + (list || '<div class="report-empty">見つかっていません。心拍が記録された時間が対象です。</div>')
+        + '<div class="rep-foot">心拍の上がり方と下がり方からの推定で、確定ではありません。</div>';
+    }
+    // One request at a time; a call made meanwhile asks once more afterwards. On
+    // failure the previous result stays; the next trigger tries again.
+    function refreshBathReport() {
+      if (pageHidden) return;                 // asked again when the page returns
+      if (bathLoading) { bathAgain = true; return; }
+      const user = currentUser;
+      bathLoading = true;
+      Promise.resolve()
+        .then(() => RmssdBridge.getBathEpisodes(user))
+        .then((episodes) => { if (user === currentUser) renderBathReport(episodes); })
+        .catch((e) => console.error('[bath] estimate failed', e))
+        .finally(() => {
+          bathLoading = false;
+          if (bathAgain) { bathAgain = false; refreshBathReport(); }
+        });
     }
     // The ‹ › stepper (wired to dayPrev/dayNext below) is the sole range control. The first
     // trend draw is left to the boot init's redrawTrend() → refreshRangeSelector(); doing it
@@ -1819,6 +1881,8 @@
       redrawTrend();
       renderActbar();
       highlightUser(n);
+      renderBathReport(null);               // never show another user's estimate
+      refreshBathReport();
     }
     (function buildUserIndicator() {
       const sel = document.getElementById('userSel');
@@ -2017,6 +2081,7 @@
       saveHistory(true);
       saveTrendAll(true);
       if (!pageHidden) { redrawFromHistory(); redrawTrend(); }
+      refreshBathReport();                  // catch-up or restored H10 records changed the database
     };
 
     // Merge backfill points (a gap recovered from H10 onboard memory) that carry
@@ -2217,6 +2282,8 @@
       curBaseline = null; lastBaselineKey = '';
       selectedRange = 'today';
       redrawFromHistory(); redrawTrend(); renderCards(); renderActbar(); highlightUser(currentUser);
+      renderBathReport(null);
+      refreshBathReport();
       renderDataStats();
     }
     function removeAllRmssdStorage() {
@@ -2865,6 +2932,8 @@
     RmssdBridge.onStatus(applyStatus);
     RmssdBridge.onPoint(pushPoint);
     RmssdBridge.start();
+    refreshBathReport();
+    setInterval(refreshBathReport, BATH_REFRESH_MS);
   </script>
 </body>
 </html>

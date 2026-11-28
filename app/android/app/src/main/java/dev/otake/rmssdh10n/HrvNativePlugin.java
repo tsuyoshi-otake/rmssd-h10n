@@ -14,6 +14,8 @@ import com.polar.sdk.api.PolarBleApi;
 import com.polar.sdk.api.PolarBleApiDefaultImpl;
 import com.polar.sdk.api.model.PolarDeviceInfo;
 
+import dev.otake.rmssdh10n.hrv.BathDetector;
+
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -389,6 +391,35 @@ public class HrvNativePlugin extends Plugin {
         long toExclusive = parseLong(call.getString("toExclusive", String.valueOf(Long.MAX_VALUE)), Long.MAX_VALUE);
         int limit = boundedLimit(call.getInt("limit", 2000));
         resolvePoints(call, db().getPointsRange(user, after, toExclusive, limit));
+    }
+
+    private static final long BATH_LOOKBACK_MS = 24L * 60 * 60 * 1000;
+
+    /** Estimated bathing periods that ended in the last 24 h, computed from stored points on
+     *  demand (#38). */
+    @PluginMethod
+    public void getBathEpisodes(PluginCall call) {
+        int user = call.getInt("user", 1);
+        long now = System.currentTimeMillis();
+        long since = now - BATH_LOOKBACK_MS;
+        BathDetector.Series series = new BathDetector.Series();
+        db().forEachVitals(user, since - BathDetector.REFERENCE_MS, now + 1000, series::add);
+        JSArray episodes = new JSArray();
+        for (BathDetector.Episode e : BathDetector.detect(series)) {
+            if (e.endMs < since) continue;
+            JSObject o = new JSObject();
+            o.put("startMs", e.startMs);
+            o.put("endMs", e.endMs);
+            o.put("restingHr", e.restingHr);
+            o.put("peakHr", e.peakHr);
+            o.put("gapCount", e.gapCount);
+            o.put("gapMs", e.gapMs);
+            o.put("motionKnown", e.motionKnown);
+            episodes.put(o);
+        }
+        JSObject ret = new JSObject();
+        ret.put("episodes", episodes);
+        call.resolve(ret);
     }
 
     private static int boundedLimit(int requested) { return Math.max(1, Math.min(2000, requested)); }

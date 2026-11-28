@@ -1,5 +1,7 @@
 package dev.otake.rmssdh10n;
 
+import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.os.SystemClock;
 import android.util.Log;
@@ -59,8 +61,10 @@ import io.reactivex.rxjava3.disposables.Disposable;
  * silent connect/search waits and reissues them with backoff. During a backoff the link
  * stands by: {@link PresenceWatch} looks for the H10 so its return starts the next attempt at
  * once (#31), and the engine lets the CPU sleep, with {@link WakeupTimer} ending the backoff
- * on time through a suspend (#32). Backfill covers delayed reconnects when an H10 recording
- * was successfully started before the gap.
+ * on time through a suspend (#32). A link the phone still holds from before (the H10 then
+ * does not advertise) is attached with {@link HeldLinkAttach} before connecting (#37).
+ * Backfill covers delayed reconnects when an H10 recording was successfully started before
+ * the gap.
  */
 public final class PolarBle {
     private static final String TAG = "PolarBle";
@@ -219,7 +223,12 @@ public final class PolarBle {
             return () -> future.cancel(false);
         }, new BleConnectionRetry.Link() {
             public boolean connected() { return linkConnected; }
-            public void connect() throws Exception { if (!stopping && api() != null) api().connectToDevice(id); }
+            public void connect() throws Exception {
+                PolarBleApi a = api();
+                if (stopping || a == null) return;
+                attachHeldLink(a);
+                a.connectToDevice(id);
+            }
             public void cancel() throws Exception { if (!stopping && api() != null) api().disconnectFromDevice(id); }
             public void report(String state, String reason, int attempt, long nextAt) {
                 stages.report(state, reason, attempt, nextAt);
@@ -433,13 +442,30 @@ public final class PolarBle {
         sink.onConnected(false);
     }
 
+    /** If the phone already links the H10 (another app or a system service holds it, e.g. after
+     *  this app's process was replaced), it does not advertise and the SDK would wait for it:
+     *  prepare the SDK to dial it directly (#37). A failure leaves the ordinary connect. */
+    @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT is requested at runtime in MainActivity
+    private void attachHeldLink(PolarBleApi a) {
+        try {
+            BluetoothDevice held = PresenceWatch.linkedToPhone(ctx, id);
+            if (held == null) return;
+            HeldLinkAttach.Outcome outcome =
+                    HeldLinkAttach.prepare(PolarSdkSessions.of(a, id), held.getName());
+            sink.log("phone already links the H10: attach " + outcome);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            sink.log("phone already links the H10: attach failed: " + e.getClass().getSimpleName());
+        }
+    }
+
     /** Re-subscribe the live streams when the link is 'connected' but no data is flowing
      *  (a stream subscription errored). Gentle on purpose: it does NOT disconnect — an
      *  explicit disconnect won't auto-reconnect (the SDK treats it as intentional) and a
      *  reconnect needs a scan, and Android returns nothing to an unfiltered scan while the
      *  screen is off (PresenceWatch's address filter is exempt); repeated disconnect
-     *  churn also wedges the BLE scanner. If the H10 is truly orphaned (after a force-stop /
-     *  abrupt kill), only a Bluetooth toggle clears it. Driven by HrvEngine's watchdog. */
+     *  churn also wedges the BLE scanner. (A link the phone keeps after our process was
+     *  replaced is taken over by the next connect, attachHeldLink, #37.) Driven by
+     *  HrvEngine's watchdog. */
     public void nudgeStreams() {
         if (stopping || api() == null) return;
         execSafe(() -> {

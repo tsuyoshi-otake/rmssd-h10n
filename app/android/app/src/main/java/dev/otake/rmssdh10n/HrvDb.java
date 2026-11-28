@@ -220,6 +220,25 @@ public final class HrvDb extends SQLiteOpenHelper implements RecordingBackfillSt
         return new PointsPage(sb.append("]").toString(), n, false, lastT);
     }
 
+    /** One stored point's heart rate, steps since the previous point and body state. */
+    public interface VitalsRow {
+        void row(long tMs, double hr, int steps, String body);
+    }
+
+    /** Stored points with a heart rate in [fromMs, toMs), oldest first, pending ones included. */
+    public void forEachVitals(int user, long fromMs, long toMs, VitalsRow sink) {
+        flush();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT t_ms,hr,steps,body FROM points_v3 "
+              + "WHERE user_id=? AND t_ms>=? AND t_ms<? AND hr IS NOT NULL ORDER BY t_ms ASC",
+                new String[]{ String.valueOf(user), String.valueOf(fromMs), String.valueOf(toMs) })) {
+            while (c.moveToNext()) {
+                sink.row(c.getLong(0), c.getDouble(1), c.isNull(2) ? 0 : c.getInt(2),
+                        c.isNull(3) ? null : c.getString(3));
+            }
+        }
+    }
+
     public static final class PointsPage {
         public final String jsonArray;
         public final int count;
