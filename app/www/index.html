@@ -44,15 +44,14 @@
     #calib { font-size: 12px; color: var(--tense); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
     .spacer { flex: 1; }
     header button, .menu-wrap { flex: none; white-space: nowrap; }
-    /* Shown only while RR has not arrived for a while: lets the user restart the H10 link
-       from the phone instead of re-seating the sensor. Outside .wrap, so the layout
-       stylesheets' grid placement is untouched. */
-    .reconnect-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+    /* Phone-only notices that need the user: restart a silent H10 link, or release a held
+       H10 recording. Outside .wrap, so the layout stylesheets' grid placement is untouched. */
+    .action-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
       background: rgba(251,191,36,.08); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--tense); }
-    .reconnect-bar[hidden] { display: none; }
-    .reconnect-bar .msg { flex: 1; min-width: 0; line-height: 1.4; }
-    .reconnect-bar button { flex: none; min-height: 40px; border-color: var(--tense); color: var(--text); font-weight: 650; }
-    .remote-view .reconnect-bar, .remote-view #reconnectMenuBtn { display: none !important; }
+    .action-bar[hidden] { display: none; }
+    .action-bar .msg { flex: 1; min-width: 0; line-height: 1.4; }
+    .action-bar button { flex: none; min-height: 40px; border-color: var(--tense); color: var(--text); font-weight: 650; }
+    .remote-view .action-bar, .remote-view #reconnectMenuBtn { display: none !important; }
     button {
       font: inherit; font-size: 13px; color: var(--text); background: var(--surface);
       border: 1px solid var(--line); border-radius: 9px; padding: 7px 13px; cursor: pointer;
@@ -339,9 +338,13 @@
       </div>
     </div>
   </header>
-  <div class="reconnect-bar" id="reconnectBar" hidden>
+  <div class="action-bar" id="reconnectBar" hidden>
     <span class="msg" id="reconnectMsg">心拍データが届いていません</span>
     <button id="reconnectBtn">H10を再接続</button>
+  </div>
+  <div class="action-bar" id="releaseBar" hidden>
+    <span class="msg">開始時刻が分からない記録がH10に残り、新しい記録を始められません</span>
+    <button id="releaseBtn">退避してH10を空ける</button>
   </div>
 
   <dialog id="deviceDialog" class="device-dialog" aria-labelledby="deviceTitle">
@@ -1538,6 +1541,10 @@
         foreign_recording: '別アプリのH10記録が動作中です。終了後に再接続してください',
         foreign_slot: 'H10に別アプリの記録が残っています。そのアプリで取り出すと記録を再開できます',
         recording_anchor_missing: '時刻を確認できないH10記録を保護しています',
+        recording_other_user: '別のユーザーで開始したH10記録を保護しています。そのユーザーに切り替えると復元します',
+        releasing_recording: 'H10の記録を端末に退避しています',
+        release_device_failed: 'H10の記録を解放できませんでした。もう一度試すか、H10を再接続してください',
+        release_storage_failed: '端末に退避できなかったため、H10の記録は削除していません',
         connect_cancel_failed: 'Bluetoothの接続処理を中断できませんでした。BluetoothをOFF→ONしてください',
         pftp_retries_exhausted: 'H10の記録取得に失敗しました。センサーを付け直してください',
         device_selection: '接続候補を検索しています',
@@ -1599,6 +1606,29 @@
       if (_lastStatus) renderReconnect(_lastStatus, _lastStatus.dataFresh !== false);
     }
 
+    // ---- held H10 recording (#35): offered only while the native engine names one ----
+    const RELEASE_CONFIRM = 'H10に残っている記録を、この端末に退避してからH10から削除します。\n\n'
+      + '・退避するのは心拍間隔の生データだけです。開始時刻が分からないためグラフには表示されず、取り出す画面もまだありません。\n'
+      + '・別の端末のこのアプリで開始した記録は、その端末で接続すると時刻付きで復元できます。その場合はキャンセルしてください。\n'
+      + '・H10からの削除は取り消せません。\n\n続けますか？';
+    function renderRelease(s) {
+      const bar = document.getElementById('releaseBar');
+      if (bar) bar.hidden = RmssdBridge.isRemote || !s.heldRecording;
+    }
+    async function requestRelease() {
+      // The id on offer when the user tapped: native refuses if it holds anything else by now.
+      const exId = _lastStatus && _lastStatus.heldRecording;
+      if (!exId || !confirm(RELEASE_CONFIRM)) return;
+      document.getElementById('releaseBar').hidden = true; // the next status decides again
+      let r = null;
+      try { r = await Promise.resolve(RmssdBridge.releaseHeldRecording(exId)); } catch (_) {}
+      const result = r && r.result;
+      baselineMsgUntil = Date.now() + 4000;
+      document.getElementById('calib').textContent = result === 'ok' ? 'H10の記録を端末に退避しています…'
+        : result === 'not_held' ? 'H10の状態が変わったため、何も削除していません'
+        : '計測が動いていないため実行できません';
+    }
+
     function renderStatus(s) {
       // The server is authoritative for the active user: when it reports a
       // different one, swap to that user's stored history and redraw.
@@ -1615,6 +1645,7 @@
       const brand = document.getElementById('brand');
       if (brand) brand.classList.toggle('on', !!s.connected);
       renderReconnect(s, dataFresh);
+      renderRelease(s);
 
       // H10 battery %; last-known is kept across a drop, so show it whenever present.
       const batt = document.getElementById('batt');
@@ -2545,6 +2576,7 @@
 
     document.getElementById('reconnectBtn').addEventListener('click', requestReconnect);
     document.getElementById('reconnectMenuBtn').addEventListener('click', requestReconnect);
+    document.getElementById('releaseBtn').addEventListener('click', requestRelease);
 
     document.getElementById('sleepLRBtn').addEventListener('click', async () => {
       const calib = document.getElementById('calib');

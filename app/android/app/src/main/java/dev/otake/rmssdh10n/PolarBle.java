@@ -27,6 +27,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.reactivex.rxjava3.disposables.Disposable;
 
@@ -123,6 +124,10 @@ public final class PolarBle {
         void recRemoved(String exId);
         /** True only for an exact recording explicitly discarded by the user. */
         boolean canRemoveDiscarded(String exId);
+        /** True while any profile's metadata can still recover this recording. */
+        boolean isTracked(String exId);
+        /** Durably keep the raw RR of a recording the user releases; throws if not stored. */
+        void recPreserveReleased(String exId, double[] rrMs);
 
         enum PersistResult {
             COMMITTED, ALREADY_COMMITTED, QUARANTINED, FAILED;
@@ -165,6 +170,12 @@ public final class PolarBle {
     private volatile boolean recordingActive = false;
     private volatile boolean linkConnected = false;   // BLE link up — gates PFTP ops
     private volatile boolean externalBlocking = false;// a non-owned recording occupies the slot
+    /** A held recording the user may release, as seen by one link generation. */
+    private static final class ReleaseOffer {
+        final int gen; final String exId;
+        ReleaseOffer(int gen, String exId) { this.gen = gen; this.exId = exId; }
+    }
+    private final AtomicReference<ReleaseOffer> releaseOffer = new AtomicReference<>();
     private int recordingAttempt = 0;                 // recording-worker only — PFTP retry counter
     private int recoveryReconnects = 0;               // recording-worker only — bounded forced reconnects on stuck PFTP
     private boolean rebondTried = false;              // recording-worker only — one OS bond reset per stuck episode
@@ -235,6 +246,24 @@ public final class PolarBle {
     /** A non-owned recording (e.g. Polar Beat) occupies the single slot, so we can't
      *  start ours — surfaced to the UI rather than silently deleting it. */
     public boolean isExternalBlocking() { return externalBlocking; }
+
+    /** The held recording the user may release on the current link, or null. */
+    public String releasableRecording() {
+        ReleaseOffer offer = releaseOffer.get();
+        return offer != null && currentRecordingJob(offer.gen) ? offer.exId : null;
+    }
+
+    /** The user confirmed releasing exactly {@code confirmedId} (#35). "ok" = queued on the
+     *  recording lane; "not_held" = that recording is not (or no longer) on offer. Callable
+     *  from any thread; claiming the offer makes a second request a no-op. Progress and
+     *  failure show up as the recording stage. */
+    public String releaseHeldRecording(String confirmedId) {
+        ReleaseOffer offer = releaseOffer.get();
+        if (offer == null || !offer.exId.equals(confirmedId) || !currentRecordingJob(offer.gen)
+                || !releaseOffer.compareAndSet(offer, null)) return "not_held";
+        recordingSafe(() -> releaseHeld(offer));
+        return "ok";
+    }
 
     /** Whether the phone holds an OS bond for this H10 (without one, an H10 that demands an
      *  encrypted link delivers no RR until the user accepts a pairing). */
@@ -691,9 +720,10 @@ public final class PolarBle {
     private enum SlotClass { EMPTY, OURS_NO_META, FOREIGN, UNKNOWN }
     private enum RetryKind { NONE, PFTP, STORAGE }
     private enum PftpFailure { TRANSIENT, AUTHORIZATION, UNKNOWN }
-    private static final class ActiveProbe {
-        final RecordingOwnership.Kind kind; final String identifier;
-        ActiveProbe(RecordingOwnership.Kind kind, String identifier) { this.kind = kind; this.identifier = identifier; }
+    private static final class SlotState {
+        final SlotClass kind;
+        final String keptId;          // OURS_NO_META: the kept recording's name, if readable
+        SlotState(SlotClass kind, String keptId) { this.kind = kind; this.keptId = keptId; }
     }
     private volatile PftpFailure lastPftpFailure = PftpFailure.UNKNOWN;
 
@@ -713,13 +743,14 @@ public final class PolarBle {
             // listable until it is finalized, so classifySlot alone cannot see it — and both
             // recovery's stop and startFresh's slot-clear would kill it. requestRecordingStatus
             // sees it live; when it is someone else's (e.g. Polar Beat), leave the slot alone.
-            ActiveProbe active = activeRecording();
+            RecordingOwnership.Probe active = activeRecording();
             if (!currentRecordingJob(gen)) return;
             if (active.kind == RecordingOwnership.Kind.UNKNOWN) {
                 sink.log("recording ownership unknown — leaving the slot untouched");
                 retry = RetryKind.PFTP;
             } else if (active.kind == RecordingOwnership.Kind.FOREIGN) {
                 externalBlocking = true;
+                releaseOffer.set(null);
                 sink.log("foreign recording active (" + active.identifier + ") — leaving the slot untouched");
                 recordingStage(gen, "needs_action", "foreign_recording", 0, 0);
                 return;
@@ -736,9 +767,8 @@ public final class PolarBle {
             // An active rmssd recording with no matching durable anchor is not safe to stop.
             if (retry == RetryKind.NONE && active.kind == RecordingOwnership.Kind.OURS
                     && (open == null || !active.identifier.equals(open.exId))) {
-                externalBlocking = true;
                 sink.log("untracked active rmssd recording — preserving it");
-                recordingStage(gen, "needs_action", "recording_anchor_missing", 0, 0);
+                holdUnanchored(gen, active.identifier);
                 return;
             }
             if (retry == RetryKind.NONE && open != null) {
@@ -752,19 +782,22 @@ public final class PolarBle {
                 // (Re-)classify even after a recovery: recovery only settles OUR exercise's
                 // fate — the slot could still hold a payload we must never overwrite, and
                 // startFreshRecording's slot-clear would otherwise churn on PFTP 106.
-                SlotClass slot = classifySlot();
-                if (slot == SlotClass.UNKNOWN) {
+                SlotState slot = classifySlot();
+                if (slot.kind == SlotClass.UNKNOWN) {
                     retry = RetryKind.PFTP; // list failed — retry rather than guessing the slot state
-                } else if (slot != SlotClass.EMPTY) {
+                } else if (slot.kind == SlotClass.FOREIGN) {
                     externalBlocking = true;
-                    sink.log(slot == SlotClass.FOREIGN
-                            ? "external recording present — not starting (slot not ours)"
-                            : "untracked rmssd recording present — preserving it; recovery metadata is missing");
-                    recordingStage(gen, "needs_action",
-                            slot == SlotClass.FOREIGN ? "foreign_slot" : "recording_anchor_missing", 0, 0);
-                    return; // never auto-delete a foreign or unanchored device payload
+                    releaseOffer.set(null);
+                    sink.log("external recording present — not starting (slot not ours)");
+                    recordingStage(gen, "needs_action", "foreign_slot", 0, 0);
+                    return; // never delete a foreign device payload
+                } else if (slot.kind == SlotClass.OURS_NO_META) {
+                    sink.log("untracked rmssd recording present — preserving it; recovery metadata is missing");
+                    holdUnanchored(gen, slot.keptId);
+                    return; // never auto-delete an unanchored device payload
                 } else {
                     externalBlocking = false;
+                    releaseOffer.set(null);
                     FetchResult started = startFreshRecording(gen);
                     if (started == FetchResult.PFTP_FAILED) retry = RetryKind.PFTP;
                     else if (started == FetchResult.STORAGE_FAILED) retry = RetryKind.STORAGE;
@@ -832,6 +865,96 @@ public final class PolarBle {
         }
     }
 
+    /** A recording of ours holds the slot and this profile has no metadata that recovers it, so
+     *  it stays on the device. Release is offered only when no profile's metadata names it: a
+     *  user switch leaves the other profile able to recover it with its time (#35). */
+    private void holdUnanchored(int gen, String exId) {
+        externalBlocking = true;
+        RecordingStore store = recordingStore;
+        Boolean tracked = null;                 // unknown: neither offer nor name another profile
+        try { if (store != null && exId != null) tracked = store.isTracked(exId); }
+        catch (Throwable storageFailure) {
+            sink.log("recording metadata read failed: " + storageFailure.getMessage());
+        }
+        String offered = tracked == null ? null
+                : HeldRecordingRelease.releasable(exId, EX_PREFIX, tracked);
+        releaseOffer.set(offered != null ? new ReleaseOffer(gen, offered) : null);
+        recordingStage(gen, "needs_action",
+                Boolean.TRUE.equals(tracked) ? "recording_other_user" : "recording_anchor_missing", 0, 0);
+    }
+
+    /** Run the user-confirmed release (order and abort rules: {@link HeldRecordingRelease}).
+     *  A failure keeps the recording on the H10 and offers it again; otherwise the slot is
+     *  looked at afresh, which starts a new recording once it is empty. */
+    private void releaseHeld(ReleaseOffer offer) {
+        int gen = offer.gen;
+        RecordingStore store = recordingStore;
+        if (store == null || !currentRecordingJob(gen)) return;
+        lastPftpFailure = PftpFailure.UNKNOWN;
+        if (!ensurePftpBond(gen) || !currentRecordingJob(gen)) return;
+        recordingStage(gen, "recording_wait", "releasing_recording", 0, 0);
+        HeldRecordingRelease.Outcome outcome;
+        try {
+            outcome = HeldRecordingRelease.run(offer.exId, EX_PREFIX, releaseSlot(gen),
+                    store::recPreserveReleased);
+        } catch (Throwable t) {
+            sink.log("release failed: " + t.getMessage());
+            outcome = HeldRecordingRelease.Outcome.DEVICE_FAILED;
+        }
+        sink.log("held recording release: " + outcome);
+        if (!currentRecordingJob(gen)) return;  // the next link's job looks at the slot again
+        if (outcome == HeldRecordingRelease.Outcome.DEVICE_FAILED
+                || outcome == HeldRecordingRelease.Outcome.STORAGE_FAILED) {
+            releaseOffer.set(offer);
+            recordingStage(gen, "needs_action",
+                    outcome == HeldRecordingRelease.Outcome.STORAGE_FAILED
+                            ? "release_storage_failed" : "release_device_failed", 0, 0);
+            return;
+        }
+        runRecordingOnConnect(gen);
+    }
+
+    private HeldRecordingRelease.Slot<PolarExerciseEntry> releaseSlot(int gen) {
+        return new HeldRecordingRelease.Slot<PolarExerciseEntry>() {
+            @Override public boolean linkCurrent() { return currentRecordingJob(gen); }
+            @Override public RecordingOwnership.Probe activeRecording() {
+                return PolarBle.this.activeRecording();
+            }
+            @Override public boolean stop() {
+                if (!stopRecording()) return false;
+                recordingActive = false;
+                return true;
+            }
+            @Override public List<PolarExerciseEntry> list() { return listExercises(); }
+            @Override public String identifier(PolarExerciseEntry entry) { return entryIdentifier(entry); }
+            @Override public double[] fetch(PolarExerciseEntry entry) {
+                try {
+                    PolarExerciseData data = api().fetchExercise(id, entry)
+                            .timeout(FETCH_TIMEOUT_S, TimeUnit.SECONDS).blockingGet();
+                    List<Integer> samples = data != null ? data.getHrSamples() : null; // RR ms
+                    if (samples == null) return null;
+                    double[] rr = new double[samples.size()];
+                    for (int i = 0; i < rr.length; i++) rr[i] = samples.get(i);
+                    return rr;
+                } catch (Throwable t) {
+                    sink.log("release fetch failed: " + t.getMessage());
+                    notePftpFailure(t);
+                    return null;
+                }
+            }
+            @Override public boolean remove(PolarExerciseEntry entry) {
+                try {
+                    api().removeExercise(id, entry).timeout(OP_TIMEOUT_S, TimeUnit.SECONDS).blockingAwait();
+                    return true;
+                } catch (Throwable t) {
+                    sink.log("release remove failed: " + t.getMessage());
+                    notePftpFailure(t);
+                    return false;
+                }
+            }
+        };
+    }
+
     /** Tear the link down through connectionRetry before the OS bond is reset, and wait (bounded)
      *  until that has happened on exec. Its settle timer reconnects even if rebond hangs. */
     private void holdLinkForRebond() {
@@ -876,17 +999,17 @@ public final class PolarBle {
 
     /** Four-way ownership probe. UNKNOWN is deliberately fail-closed: no recording-changing
      *  operation may run until ownership is positively known (#20). */
-    private ActiveProbe activeRecording() {
+    private RecordingOwnership.Probe activeRecording() {
         try {
             androidx.core.util.Pair<Boolean, String> st = api().requestRecordingStatus(id)
                     .timeout(OP_TIMEOUT_S, TimeUnit.SECONDS).blockingGet();
-            if (st == null) return new ActiveProbe(RecordingOwnership.Kind.UNKNOWN, null);
+            if (st == null) return new RecordingOwnership.Probe(RecordingOwnership.Kind.UNKNOWN, null);
             String idf = st.second;
-            return new ActiveProbe(RecordingOwnership.classify(st.first, idf, EX_PREFIX), idf);
+            return new RecordingOwnership.Probe(RecordingOwnership.classify(st.first, idf, EX_PREFIX), idf);
         } catch (Throwable t) {
             sink.log("requestRecordingStatus failed: " + t.getMessage());
             notePftpFailure(t);
-            return new ActiveProbe(RecordingOwnership.Kind.UNKNOWN, null);
+            return new RecordingOwnership.Probe(RecordingOwnership.Kind.UNKNOWN, null);
         }
     }
 
@@ -1042,8 +1165,8 @@ public final class PolarBle {
                 // The command may have reached the H10 before the acknowledgement timed out.
                 // Correlate the exact attempt ID; never retry with an older anchor.
                 boolean definitelyNotStarted = isDefiniteStartRejection(t);
-                ActiveProbe probe = definitelyNotStarted
-                        ? new ActiveProbe(RecordingOwnership.Kind.INACTIVE, null)
+                RecordingOwnership.Probe probe = definitelyNotStarted
+                        ? new RecordingOwnership.Probe(RecordingOwnership.Kind.INACTIVE, null)
                         : activeRecording();
                 RecordingStartAttempt.Resolution resolution = RecordingStartAttempt.resolveFailure(
                         definitelyNotStarted, probe.kind, exId, probe.identifier);
@@ -1108,15 +1231,17 @@ public final class PolarBle {
         return null;
     }
 
-    private SlotClass classifySlot() {
+    private SlotState classifySlot() {
         List<PolarExerciseEntry> entries = listExercises();
-        if (entries == null) return SlotClass.UNKNOWN;
-        if (entries.isEmpty()) return SlotClass.EMPTY;
+        if (entries == null) return new SlotState(SlotClass.UNKNOWN, null);
+        if (entries.isEmpty()) return new SlotState(SlotClass.EMPTY, null);
         RecordingStore store = recordingStore;
         boolean kept = false;
+        String keptId = null;
         for (PolarExerciseEntry e : entries) {
             String idf = entryIdentifier(e);
-            if (idf != null && !idf.startsWith(EX_PREFIX)) return SlotClass.FOREIGN; // known-foreign
+            if (idf != null && !idf.startsWith(EX_PREFIX))
+                return new SlotState(SlotClass.FOREIGN, null);                     // known-foreign
             if (idf == null) { kept = true; continue; }
             // ^ unreadable identifier (firmware quirk): matchEntry treats a single null-id
             //   entry as OURS during recovery, so classifying it FOREIGN here would block the
@@ -1129,12 +1254,13 @@ public final class PolarBle {
                 } catch (Throwable t) {
                     sink.log("remove discarded recording failed: " + t.getMessage());
                     notePftpFailure(t);
-                    return SlotClass.UNKNOWN;
+                    return new SlotState(SlotClass.UNKNOWN, null);
                 }
             }
             kept = true;
+            if (keptId == null) keptId = idf;
         }
-        return kept ? SlotClass.OURS_NO_META : SlotClass.EMPTY;
+        return new SlotState(kept ? SlotClass.OURS_NO_META : SlotClass.EMPTY, keptId);
     }
 
     private static String entryIdentifier(PolarExerciseEntry e) {

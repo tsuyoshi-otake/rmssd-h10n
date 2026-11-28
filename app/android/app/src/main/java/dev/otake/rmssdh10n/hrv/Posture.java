@@ -146,6 +146,9 @@ public final class Posture {
         return dot(gp, Ph) > 0 ? "back" : "forward";
     }
 
+    /** Wall-clock time of the latest accelerometer sample, 0 before the first one. */
+    public long lastSampleAt() { return lastSampleAt; }
+
     public Result compute() { return compute(System.currentTimeMillis()); }
 
     public Result compute(long nowMs) {

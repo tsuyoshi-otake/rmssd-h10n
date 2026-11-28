@@ -583,6 +583,15 @@ public final class HrvDb extends SQLiteOpenHelper implements RecordingBackfillSt
         }
     }
 
+    @Override public synchronized boolean recordingIsOpen(String exId) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM recordings WHERE ex_id=? "
+              + "AND state IN ('starting','active','active_uncertain','fetching','persisted') LIMIT 1",
+                new String[]{ exId })) {
+            return c.moveToFirst();
+        }
+    }
+
     @Override public synchronized boolean recordingIsDiscarded(String exId) {
         try (Cursor c = getReadableDatabase().rawQuery(
                 "SELECT 1 FROM recordings WHERE ex_id=? AND state='discarded_by_user' LIMIT 1",

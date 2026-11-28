@@ -402,6 +402,13 @@ public final class HrvEngine {
         return "ok";
     }
 
+    /** The user confirmed releasing the held H10 recording {@code exId} (#35). Returns "ok",
+     *  "not_held" or "not_running"; see {@link PolarBle#releaseHeldRecording}. */
+    public String releaseHeldRecording(String exId) {
+        PolarBle b = ble;
+        return b == null ? "not_running" : b.releaseHeldRecording(exId);
+    }
+
     // --- recording store: DB-backed lifecycle so the H10 recording survives an app/OS
     //     restart, replaying a fetched gap into points. The lifecycle + replay logic lives in
     //     RecordingBackfillStore; this Host exposes the live mac/user/baseline it reads and
@@ -518,11 +525,10 @@ public final class HrvEngine {
             double lnDelta0 = (base != null && rmssdSmInner != null && base.rmssd > 0)
                 ? Math.log(rmssdSmInner / base.rmssd) : Double.NaN;
             Double lnDelta = Double.isNaN(lnDelta0) ? null : lnDelta0;
-            // 活動/座位/臥位/睡眠 is ACC-derived. With posture OFF there is no motion evidence at
-            // all, and the classifier would otherwise report a permanent 座位 (or drift into
-            // 睡眠 on HR/HRV alone), so leave it unreported rather than guess.
+            // 活動/座位/臥位/睡眠 is ACC-derived: unreported with posture OFF, and BodyState
+            // itself returns null while the accelerometer is silent (#34).
             body = postureEnabled
-                ? bodyState.update(steps.walking(), p.activity, p.leanDeg,
+                ? bodyState.update(posture.lastSampleAt(), steps.walking(), p.activity, p.leanDeg,
                     hrInner, base != null ? base.hr : null, lnDelta, respOut, respConf, now)
                 : null;
         }
@@ -584,6 +590,8 @@ public final class HrvEngine {
             status.put("engine", "native");
             status.put("recording", ble != null && ble.isRecording());
             status.put("externalRecording", ble != null && ble.isExternalBlocking());
+            String held = ble != null ? ble.releasableRecording() : null;
+            status.put("heldRecording", held != null ? held : JSONObject.NULL);
             status.put("restored", lastBackfillRestored);
             status.put("battery", deviceBattery >= 0 ? deviceBattery : JSONObject.NULL);
             status.put("dataFresh", fresh);
