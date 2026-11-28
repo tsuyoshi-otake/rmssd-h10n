@@ -90,21 +90,21 @@ cat data/status.json
 {
   "connected": true,
   "mode": "hr-rr",
-  "hr": 98.0,
-  "rmssd": 4.2,
-  "sdnn": 5.1,
-  "rrCount": 23,
-  "beatsTotal": 23,
+  "hr": 60.0,
+  "rmssd": 40.0,
+  "sdnn": 50.0,
+  "rrCount": 30,
+  "beatsTotal": 30,
   "rejected": 0,
-  "rmssdSmoothed": 4.6,
-  "corrected": 2,
-  "baseline": { "rmssd": 41.2, "hr": 62.0 },
+  "rmssdSmoothed": 40.0,
+  "corrected": 0,
+  "baseline": { "rmssd": 40.0, "hr": 60.0 },
   "calibration": 1,
-  "state": { "label": "集中", "tone": "focus", "arousal": 64, "detail": "軽い覚醒。タスクに没頭しているフロー寄りの状態。" },
-  "respiration": 15.2,
-  "respirationConfidence": 0.71,
+  "state": { "label": "平常・安定", "tone": "neutral", "arousal": 50, "detail": "基準値の近く。安定した状態。" },
+  "respiration": 15.0,
+  "respirationConfidence": 0.5,
   "respirationPreview": false,
-  "updatedAt": "2026-05-21T20:44:48.000+09:00"
+  "updatedAt": "2026-01-01T12:00:00.000+09:00"
 }
 ```
 
@@ -155,17 +155,17 @@ npm run measure -- --seconds 30
 ```json
 {
   "ok": true,
-  "device": "Polar H10 1B54C836",
+  "device": "Polar H10 XXXXXXXX",
   "mode": "hr-rr",
-  "startedAt": "2026-05-21T12:04:09.986Z",
-  "finishedAt": "2026-05-21T12:04:21.986Z",
-  "durationSec": 12,
-  "samples": { "rrAccepted": 21, "rrRejected": 0, "beatsTotal": 21 },
+  "startedAt": "2026-01-01T12:00:00.000+09:00",
+  "finishedAt": "2026-01-01T12:00:30.000+09:00",
+  "durationSec": 30,
+  "samples": { "rrAccepted": 35, "rrRejected": 0, "beatsTotal": 35 },
   "metrics": {
-    "count": 21, "rmssd_ms": 4.1, "sdnn_ms": 7.5, "hr_bpm": 103.8,
-    "meanRr_ms": 578, "minRr_ms": 563, "maxRr_ms": 587
+    "count": 35, "rmssd_ms": 40.0, "sdnn_ms": 30.0, "hr_bpm": 70.0,
+    "meanRr_ms": 857, "minRr_ms": 800, "maxRr_ms": 900
   },
-  "rr_ms": [563, 563, 566, ...]
+  "rr_ms": [850, 870, 840, ...]
 }
 ```
 
