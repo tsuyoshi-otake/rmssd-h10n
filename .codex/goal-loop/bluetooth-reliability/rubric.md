@@ -1,5 +1,5 @@
 # Goal: Resolve Bluetooth reliability issues #9–#22
-Workdir: C:/Codes/tsuyoshi-otake/rmssd-h10n
+Workdir: <repository root>
 Max iterations: 8
 
 The user approved implementation of all 11 defects and 3 improvements on 2026-09-08 JST. Existing issues #9–#22 are the tracking issues. Verification is performed directly by the implementing agent, as required by repository instructions.
