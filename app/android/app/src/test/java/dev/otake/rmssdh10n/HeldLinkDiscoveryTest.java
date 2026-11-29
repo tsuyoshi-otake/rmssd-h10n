@@ -11,16 +11,22 @@ import java.util.PriorityQueue;
 
 import org.junit.Test;
 
-/** #37: finishing a connection the SDK reported without discovering the services. */
+/** #37: finishing a connection the SDK reported without discovering the services, and (#40)
+ *  re-enabling the notifications that such a late discovery loses. */
 public class HeldLinkDiscoveryTest {
     private static final class FakeServices implements HeldLinkDiscovery.Services {
         final List<String> calls = new ArrayList<>();
         final List<Long> startedAt = new ArrayList<>();
+        final List<Long> repairedAt = new ArrayList<>();
         final Clock clock;
         boolean discovered;
         /** When a started discovery completes, relative to its start; negative = never. */
         long completesAfterMs = -1;
         boolean throwOnDiscover;
+        /** GATT operations in the SDK's queue. */
+        int queued;
+        /** Notifications that the repair would find missing. */
+        int missing;
 
         FakeServices(Clock clock) { this.clock = clock; }
 
@@ -33,6 +39,15 @@ public class HeldLinkDiscoveryTest {
         @Override public void startQueuedOperations() {
             calls.add("start");
             startedAt.add(clock.now);
+        }
+        @Override public int queuedOperations() { return queued; }
+        @Override public int enableMissingNotifications() {
+            calls.add("repair");
+            repairedAt.add(clock.now);
+            return missing;
+        }
+        void queuedAt(long time, int operations) {
+            clock.after(time - clock.now, () -> queued = operations);
         }
     }
 
@@ -87,17 +102,65 @@ public class HeldLinkDiscoveryTest {
         clock.runUntil(HeldLinkDiscovery.CHECK_AFTER_MS - 1);
         assertEquals(Collections.emptyList(), services.calls);
         clock.runAll();
-        assertEquals(Arrays.asList("discover", "start"), services.calls);
+        assertEquals(Arrays.asList("discover", "start", "repair"), services.calls);
         // One poll after the poll that saw them: the SDK is filling its queue until then.
         assertEquals(Arrays.asList(HeldLinkDiscovery.CHECK_AFTER_MS + 3 * HeldLinkDiscovery.POLL_MS),
                 services.startedAt);
     }
 
-    @Test public void theWholeRepairFitsInTheTimeTheSdkWaitsForServices() {
+    @Test public void theQueueIsStartedWithinTheTimeTheSdkWaitsForServices() {
         services.completesAfterMs = 100;
         check();
         clock.runAll();
-        assertTrue(clock.now < 10_000);
+        assertTrue(services.startedAt.get(0) < 10_000);
+    }
+
+    @Test public void missedNotificationsAreReEnabledOnceTheQueueStaysEmpty() {
+        services.completesAfterMs = 100;
+        services.queued = 5;
+        services.missing = 1;
+        check();
+        services.queuedAt(3_900, 0);
+        clock.runAll();
+        assertEquals(Arrays.asList("discover", "start", "repair"), services.calls);
+        // The queue is empty from 3.9 s: seen empty at 4.0 s and still empty at 4.5 s.
+        assertEquals(Collections.singletonList(4_500L), services.repairedAt);
+        assertEquals("re-enabled notifications the late discovery missed: 1", log.get(log.size() - 1));
+        assertEquals(4_500, clock.now);
+    }
+
+    @Test public void aQueueSeenEmptyOnlyOnceIsNotYetDrained() {
+        services.completesAfterMs = 100;   // started at 2.0 s, then polled every 0.5 s
+        services.queued = 2;
+        check();
+        services.queuedAt(2_400, 0);
+        services.queuedAt(2_600, 1);       // the SDK queued another operation
+        services.queuedAt(3_100, 0);
+        clock.runAll();
+        assertEquals(Collections.singletonList(4_000L), services.repairedAt);
+    }
+
+    @Test public void aQueueThatNeverDrainsEndsTheCheckWithoutARepair() {
+        services.completesAfterMs = 100;
+        services.queued = 3;
+        check();
+        clock.runAll();
+        assertEquals(Arrays.asList("discover", "start"), services.calls);
+        assertEquals(services.startedAt.get(0)
+                + HeldLinkDiscovery.MAX_DRAIN_POLLS * HeldLinkDiscovery.POLL_MS, clock.now);
+        assertEquals("the GATT queue did not drain: missed notifications not checked",
+                log.get(log.size() - 1));
+    }
+
+    @Test public void aLinkLostBeforeTheQueueDrainsIsNotRepaired() {
+        services.completesAfterMs = 100;
+        services.queued = 3;
+        check();
+        clock.runUntil(2_600);
+        current = false;
+        services.queuedAt(2_700, 0);
+        clock.runAll();
+        assertEquals(Arrays.asList("discover", "start"), services.calls);
     }
 
     @Test public void aSupersededConnectionIsNotTouched() {

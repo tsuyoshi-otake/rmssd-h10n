@@ -9,7 +9,10 @@ import java.util.function.Consumer;
  * GATT client attaches, and SDK 6.16.1 takes that for the end of its connect sequence: it never
  * discovers the services, so no RR, battery level or H10 recording ever follows. This runs the
  * discovery the SDK skipped and then starts the GATT operations the discovery queues (the SDK's
- * own start has already run on an empty queue). A connection that has its services, as an
+ * own start has already run on an empty queue). A discovery this late can lose one of the
+ * notification enables it queues: an operation sent while the SDK rebuilds its queue completes
+ * later and takes the unsent new head with it (#40). So once the queue has drained, the enables
+ * that never completed are queued again, once. A connection that has its services, as an
  * ordinary one does, is left alone. {@link HeldLinkAttach} is what gets such a link connected.
  */
 final class HeldLinkDiscovery {
@@ -20,6 +23,11 @@ final class HeldLinkDiscovery {
         void discover();
         /** Starts the queued GATT operations; harmless while one is in flight. */
         void startQueuedOperations();
+        /** GATT operations in the SDK's queue, the one in flight included. */
+        int queuedOperations();
+        /** Queues the notification enables the SDK should have made but never completed;
+         *  returns how many. */
+        int enableMissingNotifications();
     }
 
     /** Runs a task later on the lane that owns SDK calls. */
@@ -31,6 +39,8 @@ final class HeldLinkDiscovery {
     static final long POLL_MS = 500;
     /** Polling outlasts the SDK's 10 s discovery timeout. */
     static final int MAX_POLLS = 24;
+    /** Bounds the wait for the queue to drain (30 s). */
+    static final int MAX_DRAIN_POLLS = 60;
 
     private final Services services;
     private final BooleanSupplier current;
@@ -74,6 +84,21 @@ final class HeldLinkDiscovery {
     private void startOperations() {
         services.startQueuedOperations();
         log.accept("services discovered: started the queued GATT operations");
+        step(POLL_MS, () -> awaitDrain(1, false));
+    }
+
+    /** The queue must be empty on two polls in a row: the SDK takes a finished write off the
+     *  queue just before it records the notification's state. */
+    private void awaitDrain(int poll, boolean wasEmpty) {
+        boolean empty = services.queuedOperations() == 0;
+        if (empty && wasEmpty) {
+            log.accept("re-enabled notifications the late discovery missed: "
+                    + services.enableMissingNotifications());
+        } else if (poll < MAX_DRAIN_POLLS) {
+            step(POLL_MS, () -> awaitDrain(poll + 1, empty));
+        } else {
+            log.accept("the GATT queue did not drain: missed notifications not checked");
+        }
     }
 
     private void step(long delayMs, Runnable action) {
