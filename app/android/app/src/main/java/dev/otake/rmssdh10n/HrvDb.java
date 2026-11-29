@@ -220,6 +220,25 @@ public final class HrvDb extends SQLiteOpenHelper implements RecordingBackfillSt
         return new PointsPage(sb.append("]").toString(), n, false, lastT);
     }
 
+    /** One stored point's heart rate, steps since the previous point and body state. */
+    public interface VitalsRow {
+        void row(long tMs, double hr, int steps, String body);
+    }
+
+    /** Stored points with a heart rate in [fromMs, toMs), oldest first, pending ones included. */
+    public void forEachVitals(int user, long fromMs, long toMs, VitalsRow sink) {
+        flush();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT t_ms,hr,steps,body FROM points_v3 "
+              + "WHERE user_id=? AND t_ms>=? AND t_ms<? AND hr IS NOT NULL ORDER BY t_ms ASC",
+                new String[]{ String.valueOf(user), String.valueOf(fromMs), String.valueOf(toMs) })) {
+            while (c.moveToNext()) {
+                sink.row(c.getLong(0), c.getDouble(1), c.isNull(2) ? 0 : c.getInt(2),
+                        c.isNull(3) ? null : c.getString(3));
+            }
+        }
+    }
+
     public static final class PointsPage {
         public final String jsonArray;
         public final int count;
@@ -580,6 +599,15 @@ public final class HrvDb extends SQLiteOpenHelper implements RecordingBackfillSt
             return new Rec(c.getString(0), c.getString(1), c.getInt(2), c.getString(3), c.getInt(4),
                     c.getString(5), c.getLong(6), c.getLong(7), c.getLong(8), c.getString(9),
                     c.getLong(10), c.getLong(11), c.getInt(12), c.getString(13));
+        }
+    }
+
+    @Override public synchronized boolean recordingIsOpen(String exId) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM recordings WHERE ex_id=? "
+              + "AND state IN ('starting','active','active_uncertain','fetching','persisted') LIMIT 1",
+                new String[]{ exId })) {
+            return c.moveToFirst();
         }
     }
 

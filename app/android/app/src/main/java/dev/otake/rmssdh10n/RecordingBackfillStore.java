@@ -5,6 +5,7 @@ import android.util.Log;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
 import dev.otake.rmssdh10n.hrv.Backfill;
 
@@ -42,6 +43,8 @@ final class RecordingBackfillStore implements PolarBle.RecordingStore {
         boolean backfillIsCommitted(int user, String exId, long anchorStartMs);
         void recordingQuarantine(String exId, long anchorStartMs, double[] rrMs, String reason);
         boolean recordingIsDiscarded(String exId);
+        /** Some profile's lifecycle row for this exercise has not reached a final state. */
+        boolean recordingIsOpen(String exId);
     }
 
     /** Live engine context read at callback time (mac/user/baseline change across a session). */
@@ -95,6 +98,13 @@ final class RecordingBackfillStore implements PolarBle.RecordingStore {
     }
     @Override public void recRemoved(String exId) { db.recordingMarkRemoved(exId); }
     @Override public boolean canRemoveDiscarded(String exId) { return db.recordingIsDiscarded(exId); }
+    @Override public boolean isTracked(String exId) { return db.recordingIsOpen(exId); }
+    @Override public void recPreserveReleased(String exId, double[] rrMs) {
+        // The start time is unknown (anchor 0), so no timed points. The quarantine insert
+        // replaces on its key; a distinct one keeps any earlier payload of this exercise.
+        db.recordingQuarantine(exId + "@released-" + UUID.randomUUID(), 0L, rrMs,
+                "user_released_unanchored");
+    }
 
     /** Replay RR fetched from the H10 gap recording into 1 Hz points at their start-anchored
      *  timestamps and persist them durably + atomically with a ledger row. Returns true once

@@ -291,6 +291,14 @@ public class MonitorService extends Service {
     // Baseline + RR-log controls routed from the plugin (no-op if engine off).
     /** "ok" | "not_running" | "cooldown" (see {@link HrvEngine#requestReconnect()}). */
     public String nativeReconnect() { return engine != null ? engine.requestReconnect() : "not_running"; }
+    /** "ok" | "not_held" | "not_running" (see {@link HrvEngine#releaseHeldRecording}). */
+    public String nativeReleaseHeldRecording(String exId) {
+        return engine != null ? engine.releaseHeldRecording(exId) : "not_running";
+    }
+    /** "ok" | "not_held" | "not_running" (see {@link HrvEngine#discardHeldRecording}). */
+    public String nativeDiscardHeldRecording(String exId) {
+        return engine != null ? engine.discardHeldRecording(exId) : "not_running";
+    }
     public boolean nativeResetBaseline() { if (engine == null) return false; engine.resetBaseline(); return true; }
     public boolean nativeSetBaseline(double r, double h) { return engine != null && engine.setBaseline(r, h); }
     public String nativeRrLog() { return engine != null ? engine.rrLogJson() : "[]"; }

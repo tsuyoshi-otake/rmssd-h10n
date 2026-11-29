@@ -37,14 +37,6 @@ public final class HrvEngine {
     // wall-time), so writing then would fill the gap with a flat fake line AND block
     // the offline backfill (its "skip seconds already present" would skip the gap).
     private static final long POINT_FRESH_MS = 5000;
-    // GATT can report 'connected' while the streams never deliver (an abrupt OS kill can
-    // orphan the H10's side, leaving a half-open link). The stream watchdog first re-subscribes
-    // (gentle); if RR still never arrives it escalates to a forced clean reconnect — a
-    // re-subscribe cannot heal a half-open link, only a fresh GATT can.
-    private static final long STALE_STREAM_MS = 35000;        // no RR this long after connect ⇒ first (gentle) nudge
-    private static final long STALE_ACTION_MS = 45000;        // min spacing between watchdog actions
-    private static final long STALE_FORCE_MS  = 70000;        // still no RR this long ⇒ escalate to a forced reconnect
-    private static final int  MAX_STALE_FORCE_RECONNECTS = 3; // bound forced reconnects per stale episode (churn guard)
     private static final long NOTIF_STALE_MS  = 20000;        // connected but no fresh RR this long ⇒ notify "re-attach H10"
     private static final long USER_RECONNECT_COOLDOWN_MS = 15000; // min spacing between user-requested reconnects
 
@@ -86,8 +78,9 @@ public final class HrvEngine {
     private volatile long lastRrAt = 0;          // wall-clock of the last accepted RR (data-freshness gate)
     private volatile long lastRrReceivedAt = 0;  // last physiologically plausible RR (link watchdog)
     private volatile long connectedSince = 0;    // wall-clock the current BLE connection began (0 = disconnected)
-    private long lastReconnectNudge = 0;         // stream-watchdog throttle (tick thread only)
-    private int  staleForceReconnects = 0;       // forced reconnects this stale episode (tick thread only)
+    // GATT can report 'connected' while the streams never deliver (an abrupt OS kill can
+    // orphan the H10's side, leaving a half-open link); only a fresh GATT heals that.
+    private final StallWatchdog stall = new StallWatchdog(Math::random);   // tick thread only
     private final Object reconnectLock = new Object();
     private long lastUserReconnectAt = 0;        // wall-clock of the last user-requested reconnect (guarded by reconnectLock)
     private volatile boolean watchdogRearm = false; // user reconnect issued: the tick restarts the watchdog episode
@@ -402,6 +395,21 @@ public final class HrvEngine {
         return "ok";
     }
 
+    /** The user confirmed releasing the held H10 recording {@code exId} (#35). Returns "ok",
+     *  "not_held" or "not_running"; see {@link PolarBle#releaseHeldRecording}. */
+    public String releaseHeldRecording(String exId) {
+        PolarBle b = ble;
+        return b == null ? "not_running" : b.releaseHeldRecording(exId);
+    }
+
+    /** The user confirmed deleting the held H10 recording {@code exId} unread, after a read of
+     *  it failed (#35). Returns "ok", "not_held" or "not_running"; see
+     *  {@link PolarBle#discardHeldRecording}. */
+    public String discardHeldRecording(String exId) {
+        PolarBle b = ble;
+        return b == null ? "not_running" : b.discardHeldRecording(exId);
+    }
+
     // --- recording store: DB-backed lifecycle so the H10 recording survives an app/OS
     //     restart, replaying a fetched gap into points. The lifecycle + replay logic lives in
     //     RecordingBackfillStore; this Host exposes the live mac/user/baseline it reads and
@@ -447,32 +455,25 @@ public final class HrvEngine {
         // Stream watchdog: a 'connected' link that stops delivering RR is stalled — whether it
         // NEVER delivered on this connection (half-open orphan after an abrupt kill) or went
         // silent MID-SESSION (stream error / wedged stack). Silence is measured from the later
-        // of connect time and last RR, so both cases share the same escalation: re-subscribe
-        // first (gentle); if RR still doesn't flow, force a clean reconnect, bounded per stale
-        // episode so churn can't wedge the scanner. The force budget resets once RR flows again.
-        if (watchdogRearm) {   // a user reconnect just restarted the episode: fresh force budget, nudge spacing
+        // of connect time and last RR; StallWatchdog escalates both the same way.
+        if (watchdogRearm) {   // a user reconnect just restarted the episode
             watchdogRearm = false;
-            lastReconnectNudge = now;
-            staleForceReconnects = 0;
+            stall.rearm(now);
         }
         long cs = connectedSince;
         boolean delivering = lastRrReceivedAt > 0 && now - lastRrReceivedAt < POINT_FRESH_MS;
-        if (delivering) staleForceReconnects = 0;
+        if (delivering) stall.delivering();
         long silentSince = Math.max(lastRrReceivedAt, cs);
-        if (connected && cs > 0 && !delivering && now - silentSince > STALE_STREAM_MS
-                && now - lastReconnectNudge > STALE_ACTION_MS) {
-            PolarBle b = ble;
-            if (b != null) {
-                lastReconnectNudge = now;
-                if (now - silentSince > STALE_FORCE_MS && staleForceReconnects < MAX_STALE_FORCE_RECONNECTS) {
-                    staleForceReconnects++;
-                    Log.w(TAG, "[ble] stream watchdog: no RR " + ((now - silentSince) / 1000) + "s — forcing clean reconnect "
-                            + staleForceReconnects + "/" + MAX_STALE_FORCE_RECONNECTS);
-                    b.forceReconnect();
-                } else {
-                    Log.w(TAG, "[ble] stream watchdog: no RR " + ((now - silentSince) / 1000) + "s — re-subscribing");
-                    b.nudgeStreams();
-                }
+        PolarBle stalled = ble;
+        if (stalled != null && connected && cs > 0 && !delivering) {
+            StallWatchdog.Action action = stall.silent(now, silentSince);
+            String silence = "[ble] stream watchdog: no RR " + ((now - silentSince) / 1000) + "s — ";
+            if (action == StallWatchdog.Action.FORCE) {
+                Log.w(TAG, silence + "forcing clean reconnect #" + stall.forces());
+                stalled.forceReconnect();
+            } else if (action == StallWatchdog.Action.NUDGE) {
+                Log.w(TAG, silence + "re-subscribing");
+                stalled.nudgeStreams();
             }
         }
 
@@ -518,11 +519,10 @@ public final class HrvEngine {
             double lnDelta0 = (base != null && rmssdSmInner != null && base.rmssd > 0)
                 ? Math.log(rmssdSmInner / base.rmssd) : Double.NaN;
             Double lnDelta = Double.isNaN(lnDelta0) ? null : lnDelta0;
-            // 活動/座位/臥位/睡眠 is ACC-derived. With posture OFF there is no motion evidence at
-            // all, and the classifier would otherwise report a permanent 座位 (or drift into
-            // 睡眠 on HR/HRV alone), so leave it unreported rather than guess.
+            // 活動/座位/臥位/睡眠 is ACC-derived: unreported with posture OFF, and BodyState
+            // itself returns null while the accelerometer is silent (#34).
             body = postureEnabled
-                ? bodyState.update(steps.walking(), p.activity, p.leanDeg,
+                ? bodyState.update(posture.lastSampleAt(), steps.walking(), p.activity, p.leanDeg,
                     hrInner, base != null ? base.hr : null, lnDelta, respOut, respConf, now)
                 : null;
         }
@@ -584,6 +584,10 @@ public final class HrvEngine {
             status.put("engine", "native");
             status.put("recording", ble != null && ble.isRecording());
             status.put("externalRecording", ble != null && ble.isExternalBlocking());
+            String held = ble != null ? ble.releasableRecording() : null;
+            status.put("heldRecording", held != null ? held : JSONObject.NULL);
+            String discardable = ble != null ? ble.discardableRecording() : null;
+            status.put("discardableRecording", discardable != null ? discardable : JSONObject.NULL);
             status.put("restored", lastBackfillRestored);
             status.put("battery", deviceBattery >= 0 ? deviceBattery : JSONObject.NULL);
             status.put("dataFresh", fresh);

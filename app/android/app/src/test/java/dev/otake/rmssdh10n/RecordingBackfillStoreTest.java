@@ -30,6 +30,9 @@ public class RecordingBackfillStoreTest {
         boolean committed; int committedRestored; long committedBlv = -1;
         boolean commitThrows, quarantineThrows, alreadyCommitted, quarantined;
         String quarantineReason;
+        final List<String> quarantineIds = new ArrayList<>();
+        long quarantineAnchor = -1; int quarantineCount = -1;
+        final Set<String> openIds = new HashSet<>();
 
         @Override public HrvDb.Rec recordingGetOpen(int user, String mac) { return null; }
         @Override public void recordingStarting(String exId, String mac, int user, String owner, int schemaVersion, long startRequestMs) {
@@ -53,8 +56,10 @@ public class RecordingBackfillStoreTest {
         @Override public void recordingQuarantine(String exId, long anchorStartMs, double[] rrMs, String reason) {
             if (quarantineThrows) throw new RuntimeException("quarantine boom");
             quarantined = true; quarantineReason = reason;
+            quarantineIds.add(exId); quarantineAnchor = anchorStartMs; quarantineCount = rrMs.length;
         }
         @Override public boolean recordingIsDiscarded(String exId) { return false; }
+        @Override public boolean recordingIsOpen(String exId) { return openIds.contains(exId); }
     }
 
     static class FakeHost implements RecordingBackfillStore.Host {
@@ -153,6 +158,35 @@ public class RecordingBackfillStoreTest {
         assertFalse(db.committed);
         assertTrue(db.states.contains("persisted"));
         assertEquals(Integer.valueOf(0), host.setRestored);
+    }
+
+    /** #35: the quarantine insert replaces on its key, so each released payload gets its own. */
+    @Test public void releasedPayloadIsKeptUntimedAndNeverReplacesAnEarlierOne() {
+        FakeDb db = new FakeDb();
+        RecordingBackfillStore store = new RecordingBackfillStore(db, new FakeHost());
+        store.recPreserveReleased("rmssd-1", beats(40, 800));
+        store.recPreserveReleased("rmssd-1", beats(12, 800));
+        assertEquals(2, db.quarantineIds.size());
+        for (String key : db.quarantineIds) assertTrue(key, key.startsWith("rmssd-1@released-"));
+        assertFalse(db.quarantineIds.get(0).equals(db.quarantineIds.get(1)));
+        assertEquals("user_released_unanchored", db.quarantineReason);
+        assertEquals(0L, db.quarantineAnchor);
+        assertEquals(12, db.quarantineCount);
+        assertFalse(db.committed);                          // no timed points from an unknown start
+        assertTrue(db.states.isEmpty());                    // no lifecycle row belongs to it
+    }
+
+    @Test(expected = RuntimeException.class)
+    public void releasedPayloadStorageFailureIsNotSwallowed() {
+        FakeDb db = new FakeDb(); db.quarantineThrows = true;
+        new RecordingBackfillStore(db, new FakeHost()).recPreserveReleased("rmssd-1", beats(40, 800));
+    }
+
+    @Test public void trackedMeansSomeProfileStillHasOpenMetadata() {
+        FakeDb db = new FakeDb(); db.openIds.add("rmssd-1");
+        RecordingBackfillStore store = new RecordingBackfillStore(db, new FakeHost());
+        assertTrue(store.isTracked("rmssd-1"));
+        assertFalse(store.isTracked("rmssd-2"));
     }
 
     @Test public void priorCommitIsDurableWithoutWritingDuplicateLedger() {

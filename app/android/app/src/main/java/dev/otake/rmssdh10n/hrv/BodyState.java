@@ -7,6 +7,10 @@ package dev.otake.rmssdh10n.hrv;
  * still, not-walking subject reads as SITTING; only a clearly horizontal torso
  * (lean > 65°) reads as lying. "asleep" needs the quiet+low-HR+high-HRV+slow-
  * breathing signature held for minutes — an estimate, not staging.
+ *
+ * Every state, "sitting" and "asleep" included, rests on the accelerometer: without a
+ * recent sample nothing is reported (#34). The caller ticks continuously; this gate is
+ * Android-only and not part of the JS original.
  */
 public final class BodyState {
     private static final int MOVE_ACT = 160;
@@ -14,17 +18,21 @@ public final class BodyState {
     private static final long ACTIVE_EXIT_MS = 30000;
     private static final long MIN_DWELL_MS = 12000;
     private static final double LYING_DEG = 65;
+    private static final long NEVER_CHANGED = -1_000_000_000_000L;
     private static final long SLEEP_STILL_MS = 5 * 60000;
     private static final long SLEEP_HOLD_MS = 2 * 60000;
     private static final double HR_MARGIN = 3;
     private static final double LN_SLEEP = 0.10;
     private static final double RESP_SLEEP = 14;
+    /** Longest accelerometer silence that still counts as evidence. Power-save streams one
+     *  burst every 30 s, so this rides over the usual gap and one missed burst. */
+    private static final long EVIDENCE_HOLD_MS = 75_000;
 
     private Long lastMoveAt = null;
     private Long moveSince = null;
     private Long sleepSince = null;
     private String state = "sitting";
-    private long changedAt = -1_000_000_000_000L;
+    private long changedAt = NEVER_CHANGED;
 
     public static final class Result {
         public final String state;
@@ -32,8 +40,12 @@ public final class BodyState {
         Result(String state, boolean asleep) { this.state = state; this.asleep = asleep; }
     }
 
-    public Result update(boolean walking, Integer activity, Integer leanDeg,
+    /** @param motionSampleAt wall-clock time of the latest accelerometer sample (0 = none yet)
+     *  @return the state, or null when there is no current motion evidence. What was timed
+     *      before such a lapse is forgotten: stillness cannot be assumed across it. */
+    public Result update(long motionSampleAt, boolean walking, Integer activity, Integer leanDeg,
                          Double hr, Double baseHr, Double lnDelta, Double resp, Double respConf, long now) {
+        if (now - motionSampleAt > EVIDENCE_HOLD_MS) { forget(); return null; }
         if (lastMoveAt == null) lastMoveAt = now;
 
         boolean inst = walking || (activity != null && activity > MOVE_ACT);
@@ -65,5 +77,9 @@ public final class BodyState {
         return new Result(state, asleep);
     }
 
-    public String state() { return state; }
+    private void forget() {
+        lastMoveAt = null; moveSince = null; sleepSince = null;
+        state = "sitting";
+        changedAt = NEVER_CHANGED;
+    }
 }
