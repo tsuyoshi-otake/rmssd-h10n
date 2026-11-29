@@ -1645,8 +1645,11 @@
 
     // ---- user reconnect (#33): RR silent for RECONNECT_SHOW_MS -> offer to restart the link ----
     const RECONNECT_SHOW_MS = 20000;
+    // #40: a phone's BLE scan once stopped finding a worn H10 until Bluetooth was toggled.
+    const BLUETOOTH_HINT_MS = 180000;
     const NO_RECONNECT_REASONS = new Set(['pairing', 'rebond', 'device_selection_required', 'user']);
     let noDataSince = null;
+    let notConnectedSince = null;
     let reconnectBusyUntil = 0;
     function renderReconnect(s, dataFresh) {
       const bar = document.getElementById('reconnectBar');
@@ -1655,6 +1658,8 @@
       const receiving = s.connected && dataFresh;
       if (receiving) noDataSince = null;
       else if (noDataSince == null) noDataSince = Date.now();
+      if (s.connected) notConnectedSince = null;
+      else if (notConnectedSince == null) notConnectedSince = Date.now();
       const busy = Date.now() < reconnectBusyUntil || (c.stage === 'connecting' && c.reason === 'user');
       const show = !RmssdBridge.isRemote && !receiving && !s.pairingNeeded
         && !NO_RECONNECT_REASONS.has(c.reason) && c.stage !== 'needs_action'
@@ -1665,7 +1670,9 @@
       btn.disabled = busy;
       document.getElementById('reconnectMsg').textContent = busy
         ? 'H10に再接続しています…（20秒ほどで心拍が届きます）'
-        : (s.connected ? '接続中ですが心拍データが届いていません' : 'H10に接続できていません');
+        : s.connected ? '接続中ですが心拍データが届いていません'
+        : Date.now() - notConnectedSince < BLUETOOTH_HINT_MS ? 'H10に接続できていません'
+        : 'H10に接続できていません。装着中なのに続くときは、BluetoothをOFF→ONしてください';
     }
     async function requestReconnect() {
       if (Date.now() < reconnectBusyUntil) return;

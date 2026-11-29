@@ -455,7 +455,8 @@ public final class HrvEngine {
         // Stream watchdog: a 'connected' link that stops delivering RR is stalled — whether it
         // NEVER delivered on this connection (half-open orphan after an abrupt kill) or went
         // silent MID-SESSION (stream error / wedged stack). Silence is measured from the later
-        // of connect time and last RR; StallWatchdog escalates both the same way.
+        // of connect time and last RR, but not during an H10 record read (RecordReadWindow);
+        // StallWatchdog escalates both the same way.
         if (watchdogRearm) {   // a user reconnect just restarted the episode
             watchdogRearm = false;
             stall.rearm(now);
@@ -465,6 +466,7 @@ public final class HrvEngine {
         if (delivering) stall.delivering();
         long silentSince = Math.max(lastRrReceivedAt, cs);
         PolarBle stalled = ble;
+        if (stalled != null) silentSince = stalled.silentSince(silentSince, now);
         if (stalled != null && connected && cs > 0 && !delivering) {
             StallWatchdog.Action action = stall.silent(now, silentSince);
             String silence = "[ble] stream watchdog: no RR " + ((now - silentSince) / 1000) + "s — ";

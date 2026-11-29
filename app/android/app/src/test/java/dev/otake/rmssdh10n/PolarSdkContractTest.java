@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import android.bluetooth.BluetoothGattCharacteristic;
 import android.content.ContextWrapper;
 
 import com.polar.androidcommunications.api.ble.BleDeviceListener;
@@ -12,6 +13,7 @@ import com.polar.androidcommunications.api.ble.model.BleDeviceSession;
 import com.polar.androidcommunications.api.ble.model.advertisement.BleAdvertisementContent;
 import com.polar.androidcommunications.api.ble.model.gatt.BleGattFactory;
 import com.polar.androidcommunications.api.ble.model.gatt.BleGattTxInterface;
+import com.polar.androidcommunications.api.ble.model.gatt.client.BleBattClient;
 import com.polar.androidcommunications.api.ble.model.gatt.client.psftp.BlePsFtpClient;
 import com.polar.androidcommunications.api.ble.model.gatt.client.psftp.BlePsFtpUtils;
 import com.polar.androidcommunications.common.ble.BleUtils;
@@ -32,8 +34,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
-/** #37: the Polar BLE SDK behaviour {@link PolarSdkSessions} relies on, pinned per version. */
+/** #37, #40: the Polar BLE SDK behaviour {@link PolarSdkSessions} relies on, pinned per
+ *  version. */
 public class PolarSdkContractTest {
     @Test public void theApiKeepsItsDeviceListenerWhereWeTakeItFrom() throws Exception {
         Class<?> impl = Class.forName("com.polar.sdk.impl.BDBleApiImpl", false,
@@ -71,6 +75,35 @@ public class PolarSdkContractTest {
         client.processServiceData(BlePsFtpUtils.RFC77_PFTP_MTU_CHARACTERISTIC,
                 new byte[229], 0, true);
         assertEquals(Arrays.asList(3L, 229L), sizes);
+    }
+
+    /** What {@link PolarSdkSessions#neverEnabled} relies on (#40): the SDK enables the battery
+     *  level notification by itself, and its state stays at -1 until a descriptor write
+     *  completes. */
+    @Test public void aNotificationStaysUnsetUntilItsDescriptorWriteCompletes() {
+        UUID level = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
+        int notify = BluetoothGattCharacteristic.PROPERTY_NOTIFY;
+        BleBattClient battery = new BleBattClient(
+                recording(BleGattTxInterface.class, new ArrayList<>()));
+        assertTrue(PolarSdkSessions.neverEnabled(battery, level, notify));
+        assertFalse(PolarSdkSessions.neverEnabled(battery, level,
+                BluetoothGattCharacteristic.PROPERTY_READ));
+
+        battery.descriptorWritten(level, true, 0);
+        assertFalse("enabled", PolarSdkSessions.neverEnabled(battery, level, notify));
+        battery.descriptorWritten(level, true, 5);   // insufficient authentication
+        assertFalse("failed: not retried", PolarSdkSessions.neverEnabled(battery, level, notify));
+        battery.descriptorWritten(level, false, 0);
+        assertFalse("turned off", PolarSdkSessions.neverEnabled(battery, level, notify));
+
+        battery.reset();   // a disconnect forgets the states
+        assertTrue(PolarSdkSessions.neverEnabled(battery, level, notify));
+        assertFalse("not registered", PolarSdkSessions.neverEnabled(battery,
+                UUID.fromString("00002a29-0000-1000-8000-00805f9b34fb"), notify));
+    }
+
+    @Test public void aSessionTellsHowManyOperationsAreQueued() throws Exception {
+        assertEquals(0, closedSession().transportQueueSize());
     }
 
     /** A record read relies on the SDK giving up after this long without a packet; the app only

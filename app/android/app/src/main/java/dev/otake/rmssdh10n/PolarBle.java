@@ -186,6 +186,7 @@ public final class PolarBle {
     // Engine-provided "is live RR actually stale right now?" — consulted at the moment a
     // watchdog action RUNS (exec can lag behind the tick that queued it by a whole PFTP op).
     private volatile java.util.function.BooleanSupplier rrStale = () -> true;
+    private final RecordReadWindow recordRead = new RecordReadWindow();   // #40
     // CAS-guarded so duplicate feature-ready callbacks can't queue two recording jobs.
     private final AtomicBoolean recordingHandledThisConn = new AtomicBoolean(false);
     // Bumped on every (re)connect. The recording job + its retries capture the gen they
@@ -374,6 +375,9 @@ public final class PolarBle {
     /** See {@link #rrStale}. Wire before {@link #start()}. */
     public void setRrStaleCheck(java.util.function.BooleanSupplier s) { this.rrStale = s; }
 
+    /** Where the stream watchdog may count RR silence from: {@link RecordReadWindow}. */
+    public long silentSince(long since, long now) { return recordRead.silentSince(since, now); }
+
     /** Bluetooth adapter power-cycled back ON: the SDK's auto-reconnect does not reliably
      *  survive an adapter cycle, so re-issue the connect when the link is down. */
     public void reconnectIfDown() {
@@ -508,6 +512,7 @@ public final class PolarBle {
             // Re-validate at execution time: exec may have been blocked by a long PFTP op
             // since the watchdog queued this — if RR resumed meanwhile, leave the streams be.
             if (!rrStale.getAsBoolean()) { sink.log("nudge skipped — RR already flowing"); return; }
+            if (recordRead.reading()) { sink.log("nudge skipped — reading an H10 record"); return; }
             sink.log("nudge: re-subscribing streams (stale)");
             disposeStreams();
             startHr();
@@ -1102,6 +1107,10 @@ public final class PolarBle {
         // queued it — disconnecting a link whose RR recovered meanwhile would only re-create
         // the outage it was meant to fix.
         if (onlyIfRrStale && !rrStale.getAsBoolean()) { sink.log("forced reconnect skipped — RR already flowing"); return; }
+        if (onlyIfRrStale && recordRead.reading()) {
+            sink.log("forced reconnect skipped — reading an H10 record");
+            return;
+        }
         sink.log("clean reconnect: " + reason);
         markLinkDown();
         connectionRetry.restart(reason, RESTART_SETTLE_MS);
@@ -1161,12 +1170,15 @@ public final class PolarBle {
             sink.log("H10 record read not prepared: " + e.getClass().getSimpleName());
         }
         boolean completed = false;
+        int link = connGen.get();
+        recordRead.begin(() -> isCurrentLink(link));   // the stream watchdog waits (#40)
         try {
             PolarExerciseData data = api().fetchExercise(id, entry)
                     .timeout(FETCH_TIMEOUT_S, TimeUnit.SECONDS).blockingGet();
             completed = true;
             return data;
         } finally {
+            recordRead.end(System.currentTimeMillis());   // first: nothing below may skip it
             meter.finish(completed);
             try { restore.run(); }
             catch (RuntimeException e) {
