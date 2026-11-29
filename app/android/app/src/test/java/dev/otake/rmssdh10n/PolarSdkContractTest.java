@@ -11,6 +11,9 @@ import com.polar.androidcommunications.api.ble.BleDeviceListener;
 import com.polar.androidcommunications.api.ble.model.BleDeviceSession;
 import com.polar.androidcommunications.api.ble.model.advertisement.BleAdvertisementContent;
 import com.polar.androidcommunications.api.ble.model.gatt.BleGattFactory;
+import com.polar.androidcommunications.api.ble.model.gatt.BleGattTxInterface;
+import com.polar.androidcommunications.api.ble.model.gatt.client.psftp.BlePsFtpClient;
+import com.polar.androidcommunications.api.ble.model.gatt.client.psftp.BlePsFtpUtils;
 import com.polar.androidcommunications.common.ble.BleUtils;
 import com.polar.androidcommunications.enpoints.ble.bluedroid.host.BDDeviceSessionImpl;
 import com.polar.androidcommunications.enpoints.ble.bluedroid.host.connection.ConnectionHandler;
@@ -23,8 +26,10 @@ import io.reactivex.rxjava3.schedulers.TestScheduler;
 import org.junit.Test;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -46,6 +51,34 @@ public class PolarSdkContractTest {
                 false, getClass().getClassLoader());
         assertTrue(BleDeviceListener.class.isAssignableFrom(impl));
         assertNotNull(PolarSdkSessions.connectionField(impl));
+    }
+
+    /** Where {@link PolarSdkSessions} takes a session's GATT client from, to ask for a faster
+     *  link while an H10 record is read (#35). */
+    @Test public void theSessionKeepsItsGattClientWhereTheRecordReadTakesIt() throws Exception {
+        assertNotNull(PolarSdkSessions.gattGetter(BDDeviceSessionImpl.class));
+    }
+
+    /** What {@link TransferMeter} counts: the PS-FTP client passes the size of every packet it
+     *  receives to the listener set on it. */
+    @Test public void aPsFtpClientReportsTheSizeOfEveryPacketItReceives() {
+        List<Long> sizes = new ArrayList<>();
+        BlePsFtpClient client = new BlePsFtpClient(
+                recording(BleGattTxInterface.class, new ArrayList<>()));
+        client.setProgressCallback(sizes::add);
+        client.processServiceData(BlePsFtpUtils.RFC77_PFTP_MTU_CHARACTERISTIC,
+                new byte[] { 0x06, 1, 2 }, 0, true);
+        client.processServiceData(BlePsFtpUtils.RFC77_PFTP_MTU_CHARACTERISTIC,
+                new byte[229], 0, true);
+        assertEquals(Arrays.asList(3L, 229L), sizes);
+    }
+
+    /** A record read relies on the SDK giving up after this long without a packet; the app only
+     *  caps the read as a whole (#35). */
+    @Test public void theSdkWaitsAtMost90SecondsForTheNextPacket() throws Exception {
+        Field timeout = BlePsFtpClient.class.getDeclaredField("PROTOCOL_TIMEOUT_SECONDS");
+        timeout.setAccessible(true);
+        assertEquals(90, timeout.getInt(null));
     }
 
     /** A name gives the model (H10 recording support is looked up by it), and also makes the

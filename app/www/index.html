@@ -51,6 +51,10 @@
     .action-bar[hidden] { display: none; }
     .action-bar .msg { flex: 1; min-width: 0; line-height: 1.4; }
     .action-bar button { flex: none; min-height: 40px; border-color: var(--tense); color: var(--text); font-weight: 650; }
+    /* The release notice has up to two buttons: below the text, the destructive one apart. */
+    #releaseBar { flex-wrap: wrap; }
+    #releaseBar .msg { flex-basis: 100%; }
+    #releaseBar #discardBtn { margin-left: auto; border-color: var(--high); color: var(--high); }
     .remote-view .action-bar, .remote-view #reconnectMenuBtn { display: none !important; }
     button {
       font: inherit; font-size: 13px; color: var(--text); background: var(--surface);
@@ -354,6 +358,7 @@
   <div class="action-bar" id="releaseBar" hidden>
     <span class="msg">開始時刻が分からない記録がH10に残り、新しい記録を始められません</span>
     <button id="releaseBtn">退避してH10を空ける</button>
+    <button id="discardBtn" hidden>保存せずに削除</button>
   </div>
 
   <dialog id="deviceDialog" class="device-dialog" aria-labelledby="deviceTitle">
@@ -1612,6 +1617,8 @@
         release_remove_failed: '端末に退避しましたが、H10からの削除を確認できませんでした。もう一度試してください',
         release_device_failed: 'H10の記録を解放できませんでした。もう一度試すか、H10を再接続してください',
         release_storage_failed: '端末に退避できなかったため、H10の記録は削除していません',
+        discarding_recording: 'H10の記録を削除しています',
+        discard_remove_failed: 'H10からの削除を確認できませんでした。もう一度試すか、H10を再接続してください',
         connect_cancel_failed: 'Bluetoothの接続処理を中断できませんでした。BluetoothをOFF→ONしてください',
         pftp_retries_exhausted: 'H10の記録取得に失敗しました。センサーを付け直してください',
         device_selection: '接続候補を検索しています',
@@ -1678,20 +1685,35 @@
       + '・退避するのは心拍間隔の生データだけです。開始時刻が分からないためグラフには表示されず、取り出す画面もまだありません。\n'
       + '・別の端末のこのアプリで開始した記録は、その端末で接続すると時刻付きで復元できます。その場合はキャンセルしてください。\n'
       + '・H10からの削除は取り消せません。\n\n続けますか？';
+    // Offered only after the H10 did not hand the recording over on this link.
+    const DISCARD_CONFIRM = 'H10の記録を読み出せませんでした。保存せずにH10から削除します。\n\n'
+      + '・この端末には何も保存されません。削除した記録は元に戻せません。\n'
+      + '・別の端末のこのアプリで開始した記録なら、キャンセルして、その端末で復元できるか先に試してください。\n\n'
+      + '削除しますか？';
     function renderRelease(s) {
       const bar = document.getElementById('releaseBar');
       if (bar) bar.hidden = RmssdBridge.isRemote || !s.heldRecording;
+      const discard = document.getElementById('discardBtn');
+      if (discard) discard.hidden = !s.discardableRecording;
     }
-    async function requestRelease() {
+    function requestRelease() {
+      return actOnHeldRecording('heldRecording', RELEASE_CONFIRM,
+        (exId) => RmssdBridge.releaseHeldRecording(exId), 'H10の記録を端末に退避しています…');
+    }
+    function requestDiscard() {
+      return actOnHeldRecording('discardableRecording', DISCARD_CONFIRM,
+        (exId) => RmssdBridge.discardHeldRecording(exId), 'H10の記録を削除しています…');
+    }
+    async function actOnHeldRecording(statusKey, question, act, progress) {
       // The id on offer when the user tapped: native refuses if it holds anything else by now.
-      const exId = _lastStatus && _lastStatus.heldRecording;
-      if (!exId || !confirm(RELEASE_CONFIRM)) return;
+      const exId = _lastStatus && _lastStatus[statusKey];
+      if (!exId || !confirm(question)) return;
       document.getElementById('releaseBar').hidden = true; // the next status decides again
       let r = null;
-      try { r = await Promise.resolve(RmssdBridge.releaseHeldRecording(exId)); } catch (_) {}
+      try { r = await Promise.resolve(act(exId)); } catch (_) {}
       const result = r && r.result;
       baselineMsgUntil = Date.now() + 4000;
-      document.getElementById('calib').textContent = result === 'ok' ? 'H10の記録を端末に退避しています…'
+      document.getElementById('calib').textContent = result === 'ok' ? progress
         : result === 'not_held' ? 'H10の状態が変わったため、何も削除していません'
         : '計測が動いていないため実行できません';
     }
@@ -2649,6 +2671,7 @@
     document.getElementById('reconnectBtn').addEventListener('click', requestReconnect);
     document.getElementById('reconnectMenuBtn').addEventListener('click', requestReconnect);
     document.getElementById('releaseBtn').addEventListener('click', requestRelease);
+    document.getElementById('discardBtn').addEventListener('click', requestDiscard);
 
     document.getElementById('sleepLRBtn').addEventListener('click', async () => {
       const calib = document.getElementById('calib');

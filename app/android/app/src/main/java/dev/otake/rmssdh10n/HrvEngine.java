@@ -402,6 +402,14 @@ public final class HrvEngine {
         return b == null ? "not_running" : b.releaseHeldRecording(exId);
     }
 
+    /** The user confirmed deleting the held H10 recording {@code exId} unread, after a read of
+     *  it failed (#35). Returns "ok", "not_held" or "not_running"; see
+     *  {@link PolarBle#discardHeldRecording}. */
+    public String discardHeldRecording(String exId) {
+        PolarBle b = ble;
+        return b == null ? "not_running" : b.discardHeldRecording(exId);
+    }
+
     // --- recording store: DB-backed lifecycle so the H10 recording survives an app/OS
     //     restart, replaying a fetched gap into points. The lifecycle + replay logic lives in
     //     RecordingBackfillStore; this Host exposes the live mac/user/baseline it reads and
@@ -578,6 +586,8 @@ public final class HrvEngine {
             status.put("externalRecording", ble != null && ble.isExternalBlocking());
             String held = ble != null ? ble.releasableRecording() : null;
             status.put("heldRecording", held != null ? held : JSONObject.NULL);
+            String discardable = ble != null ? ble.discardableRecording() : null;
+            status.put("discardableRecording", discardable != null ? discardable : JSONObject.NULL);
             status.put("restored", lastBackfillRestored);
             status.put("battery", deviceBattery >= 0 ? deviceBattery : JSONObject.NULL);
             status.put("dataFresh", fresh);

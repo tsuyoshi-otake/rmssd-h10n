@@ -1,24 +1,34 @@
 package dev.otake.rmssdh10n;
 
+import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothGatt;
+
 import com.polar.androidcommunications.api.ble.BleDeviceListener;
 import com.polar.androidcommunications.api.ble.model.BleDeviceSession;
 import com.polar.androidcommunications.api.ble.model.gatt.BleGattBase;
 import com.polar.androidcommunications.api.ble.model.gatt.client.BleHrClient;
+import com.polar.androidcommunications.api.ble.model.gatt.client.psftp.BlePsFtpClient;
+import com.polar.androidcommunications.api.ble.model.gatt.client.psftp.BlePsFtpUtils;
 import com.polar.androidcommunications.common.ble.BleUtils;
 import com.polar.androidcommunications.enpoints.ble.bluedroid.host.BDDeviceSessionImpl;
 import com.polar.androidcommunications.enpoints.ble.bluedroid.host.connection.ConnectionInterface;
 import com.polar.sdk.api.PolarBleApi;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Locale;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /**
- * The Polar BLE SDK 6.16.1 side of {@link HeldLinkAttach} and {@link HeldLinkDiscovery} (#37).
- * The SDK has no public way to dial a sensor that is not advertising, or to discover the
- * services of a connection it reported without them, so this takes its device listener, and
- * from the listener its GATT operations, by reflection. The app is not minified, and
- * {@code PolarSdkContractTest} fails if an SDK update moves them, changes how a session
- * becomes connectable, or no longer skips the discovery.
+ * The Polar BLE SDK 6.16.1 internals the app reaches into: for {@link HeldLinkAttach} and
+ * {@link HeldLinkDiscovery} (#37), and for the link priority and packet progress of an H10
+ * record read (#35). The SDK has no public way to dial a sensor that is not advertising, to
+ * discover the services of a connection it reported without them, or to ask for a faster link,
+ * so this takes its device listener, the listener's GATT operations and a session's GATT
+ * client by reflection. The app is not minified, and {@code PolarSdkContractTest} fails if an
+ * SDK update moves them, changes how a session becomes connectable, no longer skips the
+ * discovery, or stops reporting packets.
  */
 final class PolarSdkSessions implements HeldLinkAttach.Sessions {
     /** Heart-rate service 0x180D, little-endian as in a 16-bit service advertisement. */
@@ -70,13 +80,60 @@ final class PolarSdkSessions implements HeldLinkAttach.Sessions {
         return wrap(listener.sessionByAddress(address));   // find-or-create, without a scan
     }
 
-    /** The connected H10's session, for {@link HeldLinkDiscovery}. */
-    HeldLinkDiscovery.Services connectedServices() throws ReflectiveOperationException {
+    /** The session's GATT client, which the SDK keeps package-private. */
+    static Method gattGetter(Class<?> sessionClass) throws NoSuchMethodException {
+        Method method = sessionClass.getDeclaredMethod("getGatt");
+        if (!BluetoothGatt.class.equals(method.getReturnType())) {
+            throw new NoSuchMethodException("Polar SDK session GATT client");
+        }
+        return method;
+    }
+
+    /**
+     * Prepare the connected sensor for one record read: report the size of every PS-FTP packet
+     * to {@code onPacket}, and ask for a high-priority link from the first one on (the idle
+     * connection interval the H10 asks for, 405 ms, slows a long record; when the link is
+     * raised: {@link RecordReadPriority}). The returned action takes the listener off again and,
+     * if the link was raised, asks for the balanced priority the SDK itself uses on connect.
+     */
+    @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT is requested at runtime in MainActivity
+    Runnable prepareRead(LongConsumer onPacket, Consumer<String> log)
+            throws ReflectiveOperationException {
+        BDDeviceSessionImpl session = connected();
+        BleGattBase client = session.fetchClient(BlePsFtpUtils.RFC77_PFTP_SERVICE);
+        if (!(client instanceof BlePsFtpClient)) {
+            throw new NoSuchFieldException("Polar SDK PS-FTP client");
+        }
+        Method getter = gattGetter(BDDeviceSessionImpl.class);
+        getter.setAccessible(true);
+        BluetoothGatt gatt = (BluetoothGatt) getter.invoke(session);
+        if (gatt == null) throw new NoSuchFieldException("Polar SDK GATT client is unset");
+        BlePsFtpClient pftp = (BlePsFtpClient) client;
+        RecordReadPriority priority = new RecordReadPriority(
+                () -> gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH),
+                () -> gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED),
+                log);
+        pftp.setProgressCallback(size -> {
+            onPacket.accept(size);
+            priority.packet();
+        });
+        return () -> {
+            pftp.setProgressCallback(null);
+            priority.end();
+        };
+    }
+
+    private BDDeviceSessionImpl connected() throws NoSuchFieldException {
         BleDeviceSession found = find();
         if (!(found instanceof BDDeviceSessionImpl)) {
             throw new NoSuchFieldException("Polar SDK session of the connected sensor");
         }
-        BDDeviceSessionImpl session = (BDDeviceSessionImpl) found;
+        return (BDDeviceSessionImpl) found;
+    }
+
+    /** The connected H10's session, for {@link HeldLinkDiscovery}. */
+    HeldLinkDiscovery.Services connectedServices() throws ReflectiveOperationException {
+        BDDeviceSessionImpl session = connected();
         Field field = connectionField(listener.getClass());
         field.setAccessible(true);
         Object gatt = field.get(listener);

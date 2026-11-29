@@ -166,6 +166,17 @@ public class HrvNativePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** The user confirmed deleting the held H10 recording {@code exId} unread, as named by the
+     *  status they acted on. Resolves {result: "ok"|"not_held"|"not_running"}. */
+    @PluginMethod
+    public void discardHeldRecording(PluginCall call) {
+        MonitorService s = MonitorService.INSTANCE;
+        JSObject ret = new JSObject();
+        ret.put("result", s != null
+                ? s.nativeDiscardHeldRecording(call.getString("exId", null)) : "not_running");
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void resetBaseline(PluginCall call) {
         MonitorService s = MonitorService.INSTANCE;

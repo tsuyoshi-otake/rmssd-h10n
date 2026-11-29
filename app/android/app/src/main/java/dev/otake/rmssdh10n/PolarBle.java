@@ -69,7 +69,10 @@ import io.reactivex.rxjava3.disposables.Disposable;
 public final class PolarBle {
     private static final String TAG = "PolarBle";
     private static final int OP_TIMEOUT_S = 10;
-    private static final int FETCH_TIMEOUT_S = 60;
+    // A record read ends by itself when the SDK sees no PS-FTP packet for 90 s; this only bounds
+    // one that never stops trickling. On the device, a 60 s cap ended a 12 KB read that had not
+    // finished (#35).
+    private static final int FETCH_TIMEOUT_S = 15 * 60;
     private static final int LIST_TIMEOUT_S = 20;
     private static final int RECORDING_DEFER_S = 8;      // let live HR/ACC settle before PFTP
     private static final int RETRY_DELAY_S = 5;          // spacing for transient PFTP 106 retries
@@ -156,9 +159,10 @@ public final class PolarBle {
 
     private final BleControlQueue work = new BleControlQueue();
     private final ScheduledExecutorService exec = work.control();
-    // PFTP fetch/list/start can block for up to 60 s. Keep those waits off the live-control
-    // executor so stop/reconnect/ACC mode changes retain a bounded response time. PFTP stays
-    // strictly serial: this is separation of queues, not parallel GATT traffic.
+    // PFTP list/start block for up to LIST_TIMEOUT_S, and a record read for as long as the H10
+    // keeps sending (readRecord). Keep those waits off the live-control executor so
+    // stop/reconnect/ACC mode changes retain a bounded response time. PFTP stays strictly
+    // serial: this is separation of queues, not parallel GATT traffic.
     private final ScheduledExecutorService recordingExec = work.recording();
 
     private final LifecycleSlot<PolarBleApi> apiSlot = new LifecycleSlot<>();
@@ -174,12 +178,7 @@ public final class PolarBle {
     private volatile boolean recordingActive = false;
     private volatile boolean linkConnected = false;   // BLE link up — gates PFTP ops
     private volatile boolean externalBlocking = false;// a non-owned recording occupies the slot
-    /** A held recording the user may release, as seen by one link generation. */
-    private static final class ReleaseOffer {
-        final int gen; final String exId;
-        ReleaseOffer(int gen, String exId) { this.gen = gen; this.exId = exId; }
-    }
-    private final AtomicReference<ReleaseOffer> releaseOffer = new AtomicReference<>();
+    private final AtomicReference<HeldRecordingRelease.Offer> releaseOffer = new AtomicReference<>();
     private int recordingAttempt = 0;                 // recording-worker only — PFTP retry counter
     private int recoveryReconnects = 0;               // recording-worker only — bounded forced reconnects on stuck PFTP
     private boolean rebondTried = false;              // recording-worker only — one OS bond reset per stuck episode
@@ -258,8 +257,15 @@ public final class PolarBle {
 
     /** The held recording the user may release on the current link, or null. */
     public String releasableRecording() {
-        ReleaseOffer offer = releaseOffer.get();
+        HeldRecordingRelease.Offer offer = releaseOffer.get();
         return offer != null && isCurrentLink(offer.gen) ? offer.exId : null;
+    }
+
+    /** The held recording the user may also delete unread (a read of it failed on the current
+     *  link), or null. */
+    public String discardableRecording() {
+        HeldRecordingRelease.Offer offer = releaseOffer.get();
+        return offer != null && offer.unreadable && isCurrentLink(offer.gen) ? offer.exId : null;
     }
 
     /** The user confirmed releasing exactly {@code confirmedId} (#35). "ok" = queued on the
@@ -267,10 +273,20 @@ public final class PolarBle {
      *  from any thread; claiming the offer makes a second request a no-op. Progress and
      *  failure show up as the recording stage. */
     public String releaseHeldRecording(String confirmedId) {
-        ReleaseOffer offer = releaseOffer.get();
+        HeldRecordingRelease.Offer offer = releaseOffer.get();
         if (offer == null || !offer.exId.equals(confirmedId) || !isCurrentLink(offer.gen)
                 || !releaseOffer.compareAndSet(offer, null)) return "not_held";
         recordingSafe(() -> releaseHeld(offer));
+        return "ok";
+    }
+
+    /** The user confirmed deleting exactly {@code confirmedId} unread (#35). Like
+     *  {@link #releaseHeldRecording}, and "not_held" too unless a read of it failed. */
+    public String discardHeldRecording(String confirmedId) {
+        HeldRecordingRelease.Offer offer = releaseOffer.get();
+        if (offer == null || !offer.offersDiscard(confirmedId) || !isCurrentLink(offer.gen)
+                || !releaseOffer.compareAndSet(offer, null)) return "not_held";
+        recordingSafe(() -> discardHeld(offer));
         return "ok";
     }
 
@@ -924,33 +940,45 @@ public final class PolarBle {
         }
         String offered = tracked == null ? null
                 : HeldRecordingRelease.releasable(exId, EX_PREFIX, tracked);
-        releaseOffer.set(offered != null ? new ReleaseOffer(gen, offered) : null);
+        releaseOffer.set(offered != null ? new HeldRecordingRelease.Offer(gen, offered) : null);
         recordingStage(gen, "needs_action",
                 Boolean.TRUE.equals(tracked) ? "recording_other_user" : "recording_anchor_missing", 0, 0);
     }
 
-    /** Run the user-confirmed release (order and abort rules: {@link HeldRecordingRelease}).
-     *  A failure keeps the recording on the H10 and offers it again; otherwise the slot is
-     *  looked at afresh, which starts a new recording once it is empty. */
-    private void releaseHeld(ReleaseOffer offer) {
-        int gen = offer.gen;
+    private void releaseHeld(HeldRecordingRelease.Offer offer) {
         RecordingStore store = recordingStore;
-        if (store == null || !isCurrentLink(gen)) return;
+        if (store == null) return;
+        freeHeldSlot(offer, "releasing_recording", "release", () -> HeldRecordingRelease.run(
+                offer.exId, EX_PREFIX, releaseSlot(offer.gen), store::recPreserveReleased));
+    }
+
+    private void discardHeld(HeldRecordingRelease.Offer offer) {
+        freeHeldSlot(offer, "discarding_recording", "discard", () -> HeldRecordingRelease.discard(
+                offer.exId, EX_PREFIX, releaseSlot(offer.gen)));
+    }
+
+    /** Run a user-confirmed way of freeing the slot (order and abort rules:
+     *  {@link HeldRecordingRelease}). A failure keeps the recording on the H10 and offers it
+     *  again; otherwise the slot is looked at afresh, which starts a new recording once it is
+     *  empty. */
+    private void freeHeldSlot(HeldRecordingRelease.Offer offer, String stage, String action,
+                              java.util.function.Supplier<HeldRecordingRelease.Outcome> steps) {
+        int gen = offer.gen;
+        if (!isCurrentLink(gen)) return;
         lastPftpFailure = PftpFailure.UNKNOWN;
         if (!ensurePftpBond(gen) || !isCurrentLink(gen)) return;
-        recordingStage(gen, "recording_wait", "releasing_recording", 0, 0);
+        recordingStage(gen, "recording_wait", stage, 0, 0);
         HeldRecordingRelease.Outcome outcome;
         try {
-            outcome = HeldRecordingRelease.run(offer.exId, EX_PREFIX, releaseSlot(gen),
-                    store::recPreserveReleased);
+            outcome = steps.get();
         } catch (Throwable t) {
-            sink.log("release failed: " + t);
+            sink.log(action + " failed: " + t);
             outcome = HeldRecordingRelease.Outcome.UNEXPECTED_FAILURE;
         }
-        sink.log("held recording release: " + outcome);
+        sink.log("held recording " + action + ": " + outcome);
         if (!isCurrentLink(gen)) return;  // the next link's job looks at the slot again
         if (outcome.failureReason != null) {
-            releaseOffer.set(offer);
+            releaseOffer.set(offer.after(outcome));
             recordingStage(gen, "needs_action", outcome.failureReason, 0, 0);
             return;
         }
@@ -972,8 +1000,7 @@ public final class PolarBle {
             @Override public String identifier(PolarExerciseEntry entry) { return entryIdentifier(entry); }
             @Override public double[] fetch(PolarExerciseEntry entry) {
                 try {
-                    PolarExerciseData data = api().fetchExercise(id, entry)
-                            .timeout(FETCH_TIMEOUT_S, TimeUnit.SECONDS).blockingGet();
+                    PolarExerciseData data = readRecord(entry);
                     List<Integer> samples = data != null ? data.getHrSamples() : null; // RR ms
                     if (samples == null) {
                         sink.log("release fetch failed: no samples in the response");
@@ -1122,6 +1149,32 @@ public final class PolarBle {
         }
     }
 
+    /** Read one H10 record, for the restore and the release alike, with its progress in the log
+     *  and the link raised once the H10 answers (#35). Throws what the SDK throws. */
+    private PolarExerciseData readRecord(PolarExerciseEntry entry) {
+        TransferMeter meter = new TransferMeter(SystemClock::elapsedRealtime, sink::log);
+        Runnable restore = () -> {};
+        try {
+            restore = PolarSdkSessions.of(api(), id).prepareRead(meter::packet, sink::log);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            // The read itself works without this: it is only slower and unmeasured.
+            sink.log("H10 record read not prepared: " + e.getClass().getSimpleName());
+        }
+        boolean completed = false;
+        try {
+            PolarExerciseData data = api().fetchExercise(id, entry)
+                    .timeout(FETCH_TIMEOUT_S, TimeUnit.SECONDS).blockingGet();
+            completed = true;
+            return data;
+        } finally {
+            meter.finish(completed);
+            try { restore.run(); }
+            catch (RuntimeException e) {
+                sink.log("link priority not restored: " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
     private FetchResult fetchAndBackfill(PolarExerciseEntry entry, long anchorStartMs, String exId,
             int gen, boolean uncertainAnchor) {
         // No anchor validity check here: recPersistGap quarantines an implausible anchor
@@ -1131,8 +1184,7 @@ public final class PolarBle {
         RecordingStore store = recordingStore;
         if (store == null) return FetchResult.STORAGE_FAILED;
         try {
-            PolarExerciseData data = api().fetchExercise(id, entry)
-                    .timeout(FETCH_TIMEOUT_S, TimeUnit.SECONDS).blockingGet();
+            PolarExerciseData data = readRecord(entry);
             if (!isCurrentLink(gen)) return FetchResult.PFTP_FAILED;
             List<Integer> samples = data != null ? data.getHrSamples() : null; // RR ms (recorded as RR)
             int n = samples != null ? samples.size() : 0;

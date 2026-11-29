@@ -403,6 +403,7 @@ const hostBridge = {
   toggleSleepLR: () => useNative ? HrvNative.toggleSleepLR() : monitor.toggleSleepLR(), // -> { ok, swap }
   reconnect: () => useNative ? HrvNative.reconnect() : ({ result: 'not_running' }), // -> { result: ok|not_running|cooldown }
   releaseHeldRecording: (exId) => useNative ? HrvNative.releaseHeldRecording({ exId }) : ({ result: 'not_running' }), // -> { result: ok|not_held|not_running }
+  discardHeldRecording: (exId) => useNative ? HrvNative.discardHeldRecording({ exId }) : ({ result: 'not_running' }), // -> { result: ok|not_held|not_running }
   // Bathing periods of the last 24 h, estimated natively from the stored heart rate (#38).
   // null: there is no native engine to ask (?sim=1), so the dashboard hides the block.
   getBathEpisodes: async (user) => {
@@ -528,6 +529,7 @@ function makeRemoteBridge() {
     toggleSleepLR: () => ({ ok: false }),
     reconnect: () => ({ result: 'not_running' }), // native-only (BLE); remote view can't drive it
     releaseHeldRecording: () => ({ result: 'not_running' }), // deletes from the H10: phone only
+    discardHeldRecording: () => ({ result: 'not_running' }), // deletes from the H10: phone only
     getBathEpisodes: async () => null, // estimated from the phone's database; not shared
     setOrientation: noop,
     setRelaxVoice: () => ({ ok: false }), // native-only (host TTS); remote view can't drive it
